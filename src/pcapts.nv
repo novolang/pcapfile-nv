@@ -1,8 +1,6 @@
 // pcapts.nv — a packet's timestamp, which is a count of ticks and not
 // a time.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // A TIMESTAMP IS AN INTEGER IN A RESOLUTION IT DOES NOT CARRY
 //
 // Neither format stores a time.  Both store a count, and the size of
@@ -38,6 +36,8 @@
 // the writers that use it choose large numbers.  So the conversions
 // take it, and the `_at_offset` spelling is what makes forgetting it
 // visible.
+
+use pcaperror
 
 // How big one tick of a timestamp is.
 //
@@ -98,6 +98,88 @@ pub struct PcapUnixTime
     // negative, including when `seconds` is.
     nanoseconds: Int
 
+// ── The arithmetic the conversions share ────────────────────────────
+
+// Ten to the `e`, by repeated multiplication.  `e` is never negative
+// here; `pow10(0)` is 1.
+fn pow10(e: Int) -> Int
+    var v = 1
+    for i in 0..e
+        v = v * 10
+    v
+
+// Two to the `e`.
+fn pow2(e: Int) -> Int
+    var v = 1
+    for i in 0..e
+        v = v * 2
+    v
+
+// The whole seconds `t` is at, at the resolution `r`.
+//
+// Not `ticks / ticks_per_second`, because `pow2(63)` is the one
+// exponent a signed `Int` cannot hold and the shift answers it.
+fn whole_seconds(t: PcapTimestamp, r: PcapResolution) -> Int
+    match r
+        PcapDecimalResolution(e) => t.count / pow10(e)
+        PcapBinaryResolution(e)  =>
+            if e >= 63
+                t.count >> 63
+            else
+                t.count / pow2(e)
+
+// The ticks inside that second.
+fn inside_second(t: PcapTimestamp, r: PcapResolution) -> Int
+    match r
+        PcapDecimalResolution(e) => t.count - t.count / pow10(e) * pow10(e)
+        PcapBinaryResolution(e)  =>
+            if e >= 63
+                t.count
+            else
+                t.count - t.count / pow2(e) * pow2(e)
+
+// The nanoseconds inside a second that `rem` ticks are.
+//
+// Exact for every resolution a nanosecond can hold, and TRUNCATED
+// where a tick is finer than a nanosecond — a binary exponent above
+// thirty.  There the division is done in two steps so that the
+// product stays inside an `Int`, and the answer can be one nanosecond
+// below the exact floor.
+fn nanos_of_ticks(rem: Int, r: PcapResolution) -> Int
+    match r
+        PcapDecimalResolution(e) =>
+            if e <= 9
+                rem * pow10(9 - e)
+            else
+                rem / pow10(e - 9)
+        PcapBinaryResolution(e)  =>
+            if e <= 30
+                rem * 1000000000 / pow2(e)
+            else
+                let q = rem / pow2(e - 30)
+                q * 1000000000 / 1073741824
+
+// The ticks a count of nanoseconds is at the resolution `r`,
+// truncating where the resolution cannot hold it.
+fn ticks_of_nanos(nanos: Int, r: PcapResolution) -> Int
+    match r
+        PcapDecimalResolution(e) =>
+            if e <= 9
+                nanos / pow10(9 - e)
+            else
+                nanos * pow10(e - 9)
+        PcapBinaryResolution(e)  =>
+            if e <= 30
+                nanos * pow2(e) / 1000000000
+            else
+                // 2^e / 10^9 is written as 2^(e-9) / 1953125 so that
+                // the exponent 63, which `pow2` cannot reach, does
+                // not have to be.
+                let q = pow2(e - 9)
+                let k = q / 1953125
+                let rest = q % 1953125 * 512
+                nanos * k + nanos * rest / 1000000000
+
 // Microsecond resolution: `PcapDecimalResolution(6)`.
 //
 // What a classic pcap file with the 0xA1B2C3D4 magic is in, and what
@@ -110,7 +192,7 @@ pub struct PcapUnixTime
 //     println("${pcapts.ticks_per_second(pcapts.micros())}")   // 1000000
 // ```
 pub fn micros() -> PcapResolution
-    todo("pcapfile-nv.pcapts.micros")
+    PcapDecimalResolution(6)
 
 // Nanosecond resolution: `PcapDecimalResolution(9)`.
 //
@@ -127,7 +209,7 @@ pub fn micros() -> PcapResolution
 //     println("${pcapts.ticks_per_second(pcapts.nanos())}")    // 1000000000
 // ```
 pub fn nanos() -> PcapResolution
-    todo("pcapfile-nv.pcapts.nanos")
+    PcapDecimalResolution(9)
 
 // The resolution a pcapng `if_tsresol` octet describes.
 //
@@ -149,7 +231,16 @@ pub fn nanos() -> PcapResolution
 //         Err(e) => println(e.message())
 // ```
 pub fn resolution_of_tsresol(octet: Int) -> Result<PcapResolution, PcapError>
-    todo("pcapfile-nv.pcapts.resolution_of_tsresol")
+    if octet < 0 or octet > 255
+        return Err(PcapBadResolution(0, octet))
+    if octet >= 128
+        let exponent = octet - 128
+        if exponent > 63
+            return Err(PcapBadResolution(0, octet))
+        return Ok(PcapBinaryResolution(exponent))
+    if octet > 18
+        return Err(PcapBadResolution(0, octet))
+    Ok(PcapDecimalResolution(octet))
 
 // The `if_tsresol` octet a resolution is written as.
 //
@@ -165,7 +256,15 @@ pub fn resolution_of_tsresol(octet: Int) -> Result<PcapResolution, PcapError>
 //         Err(e) => println(e.message())
 // ```
 pub fn tsresol_octet(r: PcapResolution) -> Result<Int, PcapError>
-    todo("pcapfile-nv.pcapts.tsresol_octet")
+    match r
+        PcapDecimalResolution(e) =>
+            if e < 0 or e > 127
+                return Err(PcapUnwritable(0, "a decimal exponent of ${e} in one octet"))
+            Ok(e)
+        PcapBinaryResolution(e)  =>
+            if e < 0 or e > 127
+                return Err(PcapUnwritable(0, "a binary exponent of ${e} in one octet"))
+            Ok(128 + e)
 
 // How many ticks make one second at this resolution.
 //
@@ -181,7 +280,9 @@ pub fn tsresol_octet(r: PcapResolution) -> Result<Int, PcapError>
 //     println("${pcapts.ticks_per_second(PcapBinaryResolution(16))}")   // 65536
 // ```
 pub fn ticks_per_second(r: PcapResolution) -> Int
-    todo("pcapfile-nv.pcapts.ticks_per_second")
+    match r
+        PcapDecimalResolution(e) => pow10(e)
+        PcapBinaryResolution(e)  => pow2(e)
 
 // Whether this resolution is finer than one nanosecond.
 //
@@ -199,7 +300,9 @@ pub fn ticks_per_second(r: PcapResolution) -> Int
 //     println("${pcapts.is_finer_than_nanosecond(pcapts.nanos())}")             // false
 // ```
 pub fn is_finer_than_nanosecond(r: PcapResolution) -> Bool
-    todo("pcapfile-nv.pcapts.is_finer_than_nanosecond")
+    match r
+        PcapDecimalResolution(e) => e > 9
+        PcapBinaryResolution(e)  => e > 30
 
 // A timestamp from a tick count.
 //
@@ -210,7 +313,7 @@ pub fn is_finer_than_nanosecond(r: PcapResolution) -> Bool
 //     println("${pcapts.ticks(pcapts.timestamp(42))}")     // 42
 // ```
 pub fn timestamp(count: Int) -> PcapTimestamp
-    todo("pcapfile-nv.pcapts.timestamp")
+    PcapTimestamp { count: count }
 
 // The tick count a timestamp holds.
 //
@@ -221,7 +324,7 @@ pub fn timestamp(count: Int) -> PcapTimestamp
 //     println("${pcapts.ticks(pcapts.timestamp(42))}")     // 42
 // ```
 pub fn ticks(t: PcapTimestamp) -> Int
-    todo("pcapfile-nv.pcapts.ticks")
+    t.count
 
 // A timestamp from the two 32-bit halves an Enhanced Packet Block
 // writes.
@@ -240,7 +343,7 @@ pub fn ticks(t: PcapTimestamp) -> Int
 //     println("${pcapts.ticks(pcapts.from_halves(1, 0))}")   // 4294967296
 // ```
 pub fn from_halves(high: Int, low: Int) -> PcapTimestamp
-    todo("pcapfile-nv.pcapts.from_halves")
+    PcapTimestamp { count: high * 4294967296 + low }
 
 // The high 32 bits of a tick count, for a writer.
 //
@@ -251,7 +354,7 @@ pub fn from_halves(high: Int, low: Int) -> PcapTimestamp
 //     println("${pcapts.high_half(pcapts.timestamp(4294967296))}")    // 1
 // ```
 pub fn high_half(t: PcapTimestamp) -> Int
-    todo("pcapfile-nv.pcapts.high_half")
+    t.count / 4294967296
 
 // The low 32 bits of a tick count, for a writer.
 //
@@ -262,7 +365,7 @@ pub fn high_half(t: PcapTimestamp) -> Int
 //     println("${pcapts.low_half(pcapts.timestamp(4294967296))}")     // 0
 // ```
 pub fn low_half(t: PcapTimestamp) -> Int
-    todo("pcapfile-nv.pcapts.low_half")
+    t.count - t.count / 4294967296 * 4294967296
 
 // A Unix instant from whole seconds and nanoseconds.
 //
@@ -277,7 +380,7 @@ pub fn low_half(t: PcapTimestamp) -> Int
 //     println("${pcapts.unix_time(1700000000, 0).seconds}")
 // ```
 pub fn unix_time(seconds: Int, nanoseconds: Int) -> PcapUnixTime
-    todo("pcapfile-nv.pcapts.unix_time")
+    PcapUnixTime { seconds: seconds, nanoseconds: nanoseconds }
 
 // A tick count as a Unix instant, at a resolution and with an
 // interface's offset added.
@@ -299,7 +402,9 @@ pub fn unix_time(seconds: Int, nanoseconds: Int) -> PcapUnixTime
 //     println("${u.nanoseconds}")                  // 500000000
 // ```
 pub fn to_unix(t: PcapTimestamp, r: PcapResolution, offset_seconds: Int) -> PcapUnixTime
-    todo("pcapfile-nv.pcapts.to_unix")
+    PcapUnixTime {
+        seconds: whole_seconds(t, r) + offset_seconds,
+        nanoseconds: nanos_of_ticks(inside_second(t, r), r) }
 
 // A Unix instant as a tick count, at a resolution and with an
 // interface's offset subtracted.
@@ -322,7 +427,13 @@ pub fn to_unix(t: PcapTimestamp, r: PcapResolution, offset_seconds: Int) -> Pcap
 // ```
 pub fn from_unix(u: PcapUnixTime, r: PcapResolution,
                  offset_seconds: Int) -> Result<PcapTimestamp, PcapError>
-    todo("pcapfile-nv.pcapts.from_unix")
+    if u.nanoseconds < 0 or u.nanoseconds > 999999999
+        return Err(PcapUnwritable(0, "${u.nanoseconds} nanoseconds in the field that holds under a second"))
+    let count = (u.seconds - offset_seconds) * ticks_per_second(r)
+                + ticks_of_nanos(u.nanoseconds, r)
+    if count < 0
+        return Err(PcapUnwritable(0, "an instant before the interface's own epoch"))
+    Ok(PcapTimestamp { count: count })
 
 // Whether an instant survives being written at this resolution and
 // read back unchanged.
@@ -342,7 +453,18 @@ pub fn from_unix(u: PcapUnixTime, r: PcapResolution,
 //     println("${pcapts.is_exact(u, pcapts.nanos())}")      // true
 // ```
 pub fn is_exact(u: PcapUnixTime, r: PcapResolution) -> Bool
-    todo("pcapfile-nv.pcapts.is_exact")
+    match r
+        PcapDecimalResolution(e) =>
+            if e > 9
+                true
+            else
+                u.nanoseconds - u.nanoseconds / pow10(9 - e) * pow10(9 - e) == 0
+        PcapBinaryResolution(e)  =>
+            if e >= 9
+                1953125 * (u.nanoseconds / 1953125) == u.nanoseconds
+            else
+                let span = pow2(9 - e) * 1953125
+                u.nanoseconds - u.nanoseconds / span * span == 0
 
 // A classic pcap record's two fields as a tick count.
 //
@@ -360,7 +482,7 @@ pub fn is_exact(u: PcapUnixTime, r: PcapResolution) -> Bool
 //     println("${pcapts.ticks(t)}")                 // 1700000000500000
 // ```
 pub fn from_classic(seconds: Int, fraction: Int, r: PcapResolution) -> PcapTimestamp
-    todo("pcapfile-nv.pcapts.from_classic")
+    PcapTimestamp { count: seconds * ticks_per_second(r) + fraction }
 
 // The whole-seconds field a classic record writes, for a writer.
 //
@@ -372,7 +494,7 @@ pub fn from_classic(seconds: Int, fraction: Int, r: PcapResolution) -> PcapTimes
 //     println("${pcapts.classic_seconds(t, pcapts.micros())}")   // 1700000000
 // ```
 pub fn classic_seconds(t: PcapTimestamp, r: PcapResolution) -> Int
-    todo("pcapfile-nv.pcapts.classic_seconds")
+    whole_seconds(t, r)
 
 // The fraction field a classic record writes, for a writer.
 //
@@ -387,4 +509,4 @@ pub fn classic_seconds(t: PcapTimestamp, r: PcapResolution) -> Int
 //     println("${pcapts.classic_fraction(t, pcapts.micros())}")  // 500000
 // ```
 pub fn classic_fraction(t: PcapTimestamp, r: PcapResolution) -> Int
-    todo("pcapfile-nv.pcapts.classic_fraction")
+    inside_second(t, r)

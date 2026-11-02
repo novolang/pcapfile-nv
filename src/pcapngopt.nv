@@ -1,8 +1,6 @@
 // pcapngopt.nv — a pcapng option, whose code means different things
 // in different blocks.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE SAME NUMBER, THREE MEANINGS
 //
 // Every pcapng block may end with a list of options, and an option is
@@ -38,6 +36,10 @@
 // the length field alone falls off the alignment at the first option
 // whose value is not a multiple of four — which is most of them,
 // because `if_tsresol` is one octet.
+
+use pcapbyte
+use pcaperror
+use pcapngblock
 
 // One option, as it lies in a block.
 //
@@ -165,7 +167,7 @@ pub enum PcapngOptionName
 //     println("${pcapngopt.option(9, list.zeros(1)).code}")   // 9
 // ```
 pub fn option(code: Int, value: [u8]) -> PcapngOption
-    todo("pcapfile-nv.pcapngopt.option")
+    PcapngOption { code: code, value: value }
 
 // A comment option: code 1, with the text as UTF-8.
 //
@@ -179,7 +181,7 @@ pub fn option(code: Int, value: [u8]) -> PcapngOption
 //     println("${pcapngopt.comment("captured at the edge router").code}")  // 1
 // ```
 pub fn comment(text: Str) -> PcapngOption
-    todo("pcapfile-nv.pcapngopt.comment")
+    PcapngOption { code: 1, value: utf8_of(text) }
 
 // The end-of-options option: code 0, with no value.
 //
@@ -193,7 +195,96 @@ pub fn comment(text: Str) -> PcapngOption
 //     println("${list.len(pcapngopt.end_of_options().value)}")    // 0
 // ```
 pub fn end_of_options() -> PcapngOption
-    todo("pcapfile-nv.pcapngopt.end_of_options")
+    PcapngOption { code: 0, value: [] }
+
+// ── The two byte-width crossings ────────────────────────────────────
+
+// `text`'s UTF-8 octets.
+//
+// A loop over `str.byte_at_or` rather than `bytes.from_str`, because
+// that is the one of the two that every tier has.
+fn utf8_of(text: Str) -> [u8]
+    var out: [u8] = []
+    for i in 0..str.len(text)
+        list.push(out, str.byte_at_or(text, i, 0) as u8)
+    out
+
+// `value` read as UTF-8 text.
+fn text_in(value: [u8]) -> Str
+    var out = ""
+    for b in value
+        out = out + str.from_byte(b as Int)
+    out
+
+// ── The code tables, one per block that defines codes ───────────────
+
+// The two codes every block means the same way, and the shell for
+// everything else.  A block this package does not decode still has
+// options, and code 0 and code 1 mean what they mean everywhere.
+fn generic_code(code: Int) -> PcapngOptionName
+    match code
+        0 => PcapngOptEndOfOpt
+        1 => PcapngOptComment
+        _ => PcapngOptOther(code)
+
+// The Section Header Block's option codes, section 4.2.
+fn shb_code(code: Int) -> PcapngOptionName
+    match code
+        0 => PcapngOptEndOfOpt
+        1 => PcapngOptComment
+        2 => PcapngShbHardware
+        3 => PcapngShbOs
+        4 => PcapngShbUserAppl
+        _ => PcapngOptOther(code)
+
+// The Interface Description Block's, section 4.2.
+fn idb_code(code: Int) -> PcapngOptionName
+    match code
+        0  => PcapngOptEndOfOpt
+        1  => PcapngOptComment
+        2  => PcapngIfName
+        3  => PcapngIfDescription
+        8  => PcapngIfSpeed
+        9  => PcapngIfTsResol
+        11 => PcapngIfFilter
+        12 => PcapngIfOs
+        13 => PcapngIfFcsLen
+        14 => PcapngIfTsOffset
+        15 => PcapngIfHardware
+        _  => PcapngOptOther(code)
+
+// The Enhanced Packet Block's.
+fn epb_code(code: Int) -> PcapngOptionName
+    match code
+        0 => PcapngOptEndOfOpt
+        1 => PcapngOptComment
+        2 => PcapngEpbFlags
+        3 => PcapngEpbHash
+        4 => PcapngEpbDropCount
+        5 => PcapngEpbPacketId
+        _ => PcapngOptOther(code)
+
+// The Interface Statistics Block's.
+fn isb_code(code: Int) -> PcapngOptionName
+    match code
+        0 => PcapngOptEndOfOpt
+        1 => PcapngOptComment
+        2 => PcapngIsbStartTime
+        3 => PcapngIsbEndTime
+        4 => PcapngIsbIfRecv
+        5 => PcapngIsbIfDrop
+        6 => PcapngIsbFilterAccept
+        7 => PcapngIsbOsDrop
+        8 => PcapngIsbUsrDeliv
+        _ => PcapngOptOther(code)
+
+// FIVE NAMES COME FROM A MODULE THIS ONE MAY NOT IMPORT.
+// `PcapngBlockType` and its four packet-block variants are declared
+// in `pcapngblock`, which imports this module, so the `use
+// pcapngblock` this file would otherwise want closes a cycle the
+// package build refuses — and the names resolve out of the unit
+// instead, so nothing complains.  See the filing
+// `language/a-package-module-resolves-a-sibling-s-name-that-it-cannot-import`.
 
 // What an option code means in a given block.
 //
@@ -211,7 +302,12 @@ pub fn end_of_options() -> PcapngOption
 //         _            => println("something else")
 // ```
 pub fn option_name(b: PcapngBlockType, code: Int) -> PcapngOptionName
-    todo("pcapfile-nv.pcapngopt.option_name")
+    match b
+        PcapngSectionHeader        => shb_code(code)
+        PcapngInterfaceDescription => idb_code(code)
+        PcapngEnhancedPacket       => epb_code(code)
+        PcapngInterfaceStatistics  => isb_code(code)
+        _                          => generic_code(code)
 
 // The 16-bit code an option name is written as.
 //
@@ -222,7 +318,33 @@ pub fn option_name(b: PcapngBlockType, code: Int) -> PcapngOptionName
 //     println("${pcapngopt.option_code(PcapngIsbIfDrop)}")    // 5
 // ```
 pub fn option_code(n: PcapngOptionName) -> Int
-    todo("pcapfile-nv.pcapngopt.option_code")
+    match n
+        PcapngOptEndOfOpt     => 0
+        PcapngOptComment      => 1
+        PcapngShbHardware     => 2
+        PcapngShbOs           => 3
+        PcapngShbUserAppl     => 4
+        PcapngIfName          => 2
+        PcapngIfDescription   => 3
+        PcapngIfSpeed         => 8
+        PcapngIfTsResol       => 9
+        PcapngIfFilter        => 11
+        PcapngIfOs            => 12
+        PcapngIfFcsLen        => 13
+        PcapngIfTsOffset      => 14
+        PcapngIfHardware      => 15
+        PcapngEpbFlags        => 2
+        PcapngEpbHash         => 3
+        PcapngEpbDropCount    => 4
+        PcapngEpbPacketId     => 5
+        PcapngIsbStartTime    => 2
+        PcapngIsbEndTime      => 3
+        PcapngIsbIfRecv       => 4
+        PcapngIsbIfDrop       => 5
+        PcapngIsbFilterAccept => 6
+        PcapngIsbOsDrop       => 7
+        PcapngIsbUsrDeliv     => 8
+        PcapngOptOther(code)  => code
 
 // The specification's name for an option, in its block:
 // `"if_tsresol"`, `"epb_flags"`, `"opt_comment"`.
@@ -237,7 +359,33 @@ pub fn option_code(n: PcapngOptionName) -> Int
 //     println(pcapngopt.option_label(PcapngIfTsOffset))       // if_tsoffset
 // ```
 pub fn option_label(n: PcapngOptionName) -> Str
-    todo("pcapfile-nv.pcapngopt.option_label")
+    match n
+        PcapngOptEndOfOpt     => "opt_endofopt"
+        PcapngOptComment      => "opt_comment"
+        PcapngShbHardware     => "shb_hardware"
+        PcapngShbOs           => "shb_os"
+        PcapngShbUserAppl     => "shb_userappl"
+        PcapngIfName          => "if_name"
+        PcapngIfDescription   => "if_description"
+        PcapngIfSpeed         => "if_speed"
+        PcapngIfTsResol       => "if_tsresol"
+        PcapngIfFilter        => "if_filter"
+        PcapngIfOs            => "if_os"
+        PcapngIfFcsLen        => "if_fcslen"
+        PcapngIfTsOffset      => "if_tsoffset"
+        PcapngIfHardware      => "if_hardware"
+        PcapngEpbFlags        => "epb_flags"
+        PcapngEpbHash         => "epb_hash"
+        PcapngEpbDropCount    => "epb_dropcount"
+        PcapngEpbPacketId     => "epb_packetid"
+        PcapngIsbStartTime    => "isb_starttime"
+        PcapngIsbEndTime      => "isb_endtime"
+        PcapngIsbIfRecv       => "isb_ifrecv"
+        PcapngIsbIfDrop       => "isb_ifdrop"
+        PcapngIsbFilterAccept => "isb_filteraccept"
+        PcapngIsbOsDrop       => "isb_osdrop"
+        PcapngIsbUsrDeliv     => "isb_usrdeliv"
+        PcapngOptOther(code)  => "opt_${code}"
 
 // The first option in the list with this name, in this block, or
 // `None`.
@@ -258,7 +406,10 @@ pub fn option_label(n: PcapngOptionName) -> Str
 //         None    => println("no if_tsresol on this interface")
 // ```
 pub fn named(options: [PcapngOption], b: PcapngBlockType, n: PcapngOptionName) -> ?PcapngOption
-    todo("pcapfile-nv.pcapngopt.named")
+    for o in options
+        if option_name(b, o.code) == n
+            return Some(o)
+    None
 
 // Every option in the list with this name, in this block.
 //
@@ -276,7 +427,11 @@ pub fn named(options: [PcapngOption], b: PcapngBlockType, n: PcapngOptionName) -
 //     println("${list.len(pcapngopt.all(opts, PcapngSectionHeader, PcapngOptComment))}")
 // ```
 pub fn all(options: [PcapngOption], b: PcapngBlockType, n: PcapngOptionName) -> [PcapngOption]
-    todo("pcapfile-nv.pcapngopt.all")
+    var out: [PcapngOption] = []
+    for o in options
+        if option_name(b, o.code) == n
+            list.push(out, o)
+    out
 
 // An option's value as UTF-8 text.
 //
@@ -293,7 +448,7 @@ pub fn all(options: [PcapngOption], b: PcapngBlockType, n: PcapngOptionName) -> 
 //     println(pcapngopt.text_of(pcapngopt.comment("eth0 at the edge")))
 // ```
 pub fn text_of(o: PcapngOption) -> Str
-    todo("pcapfile-nv.pcapngopt.text_of")
+    text_in(o.value)
 
 // An option's value as one octet, or `None` when it is not exactly
 // one octet long.
@@ -310,7 +465,9 @@ pub fn text_of(o: PcapngOption) -> Str
 //         None    => println("not a one-octet option")
 // ```
 pub fn octet_of(o: PcapngOption) -> ?Int
-    todo("pcapfile-nv.pcapngopt.octet_of")
+    if list.len(o.value) != 1
+        return None
+    Some(o.value[0] as Int)
 
 // An option's value as an unsigned 32-bit number in the section's
 // byte order, or `None` when it is not exactly four octets long.
@@ -330,7 +487,9 @@ pub fn octet_of(o: PcapngOption) -> ?Int
 //         None    => println("not a four-octet option")
 // ```
 pub fn u32_of(o: PcapngOption, ord: PcapByteOrder) -> ?Int
-    todo("pcapfile-nv.pcapngopt.u32_of")
+    if list.len(o.value) != 4
+        return None
+    pcapbyte.read_u32(o.value, 0, ord)
 
 // An option's value as an unsigned 64-bit number in the section's
 // byte order, or `None` when it is not exactly eight octets long or
@@ -349,7 +508,9 @@ pub fn u32_of(o: PcapngOption, ord: PcapByteOrder) -> ?Int
 //         None    => println("not an eight-octet option")
 // ```
 pub fn u64_of(o: PcapngOption, ord: PcapByteOrder) -> ?Int
-    todo("pcapfile-nv.pcapngopt.u64_of")
+    if list.len(o.value) != 8
+        return None
+    pcapbyte.read_u64(o.value, 0, ord)
 
 // How many octets this option occupies in a block: four of header,
 // the value, and the padding to the next 32-bit boundary.
@@ -366,7 +527,8 @@ pub fn u64_of(o: PcapngOption, ord: PcapByteOrder) -> ?Int
 //     println("${pcapngopt.padded_length(pcapngopt.option(9, list.zeros(1)))}")   // 8
 // ```
 pub fn padded_length(o: PcapngOption) -> Int
-    todo("pcapfile-nv.pcapngopt.padded_length")
+    let n = list.len(o.value)
+    4 + n + padding_for(n)
 
 // How many octets of padding follow a run of `length` octets, to
 // reach the next 32-bit boundary.
@@ -383,7 +545,12 @@ pub fn padded_length(o: PcapngOption) -> Int
 //     println("${pcapngopt.padding_for(4)}")         // 0
 // ```
 pub fn padding_for(length: Int) -> Int
-    todo("pcapfile-nv.pcapngopt.padding_for")
+    let over = length % 4
+    if over == 0
+        return 0
+    if over < 0
+        return 0
+    4 - over
 
 // Every option in an options area, read from octets.
 //
@@ -407,4 +574,18 @@ pub fn padding_for(length: Int) -> Int
 // ```
 pub fn parse_options(bytes: [u8], ord: PcapByteOrder, limit: Int,
                      at: Int) -> Result<[PcapngOption], PcapError>
-    todo("pcapfile-nv.pcapngopt.parse_options")
+    var out: [PcapngOption] = []
+    let n = list.len(bytes)
+    var i = 0
+    while i + 4 <= n
+        let code = pcapbyte.read_u16(bytes, i, ord) ?? 0
+        let length = pcapbyte.read_u16(bytes, i + 2, ord) ?? 0
+        if code == 0
+            return Ok(out)
+        if i + 4 + length > n
+            return Err(PcapBadOption(at + i, code, length))
+        if list.len(out) >= limit
+            return Err(PcapTooManyOptions(at, limit))
+        list.push(out, PcapngOption { code: code, value: list.slice(bytes, i + 4, i + 4 + length) })
+        i = i + 4 + length + padding_for(length)
+    Ok(out)

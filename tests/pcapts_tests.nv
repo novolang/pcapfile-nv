@@ -1,7 +1,6 @@
 // tests/pcapts_tests.nv — the resolutions, and the conversions that
 // take one as an argument because a timestamp does not carry it.
 //
-// They COMPILE today and they FAIL at run with `not implemented`.
 // The rules come from libpcap's two magic numbers and from the pcapng
 // specification's `if_tsresol`, section 4.2 option 9.
 

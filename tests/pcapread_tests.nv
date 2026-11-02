@@ -1,7 +1,6 @@
 // tests/pcapread_tests.nv — the reader: what a prefix is, what a
 // truncation is, and where a payload lives.
 //
-// They COMPILE today and they FAIL at run with `not implemented`.
 // The fixture is the smallest complete classic capture there is: the
 // 24-octet file header of a little-endian microsecond Ethernet file.
 

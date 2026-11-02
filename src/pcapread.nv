@@ -1,8 +1,6 @@
 // pcapread.nv — the load-bearing interface: one reader for both
 // capture formats, which owns no file and copies no payload.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // FEED AND DRAIN
 //
 // This is a `core` package, so its budget is no effects at all: it
@@ -63,6 +61,14 @@
 // program that needs a packet's direction before it looks at the
 // packet has to buffer it itself — the format made that choice, and a
 // reader that pretended otherwise would be the one buffering.
+
+use pcapbyte
+use pcaperror
+use pcaphdr
+use pcaplink
+use pcapngblock
+use pcapngopt
+use pcapts
 
 // What the caller will not let a reader grow past.
 //
@@ -202,6 +208,809 @@ pub struct PcapReader
     pending: [u8]
     consumed: Int
     interfaces: [PcapngInterface]
+    // What is being read.  `PcapStep` below is the list.
+    step: PcapStep
+    // The format, once the first four octets have said.
+    format: ?PcapFormat
+    // The byte order of the CURRENT SECTION.  A Section Header Block
+    // may change it, which is the whole reason it lives here rather
+    // than on the file header.
+    ord: ?PcapByteOrder
+    // A classic file's header, which is also its one interface.
+    classic: ?PcapFileHeader
+    // The current section, or `None` in a classic file.
+    section: ?PcapngSection
+    // How many octets of the body being streamed are still to come.
+    left: Int
+    // How many octets the current buffered unit holds, or, while a
+    // body is streaming, how long the tail that follows it will be.
+    unit: Int
+    // Where the current block starts in the stream, how long the file
+    // said it is, and what kind of block it is.
+    block_at: Int
+    block_total: Int
+    block_kind: PcapngBlockType
+    // How many padding octets a tail region holds before the options
+    // that follow it.
+    tail_pad: Int
+
+// ── The state between one unit and the next ─────────────────────────
+
+// What the reader is in the middle of reading.
+//
+// A unit is either BUFFERED — its octets are held until it is whole,
+// and it is then decoded or checked — or STREAMED, which is what a
+// payload is: its octets go straight back as spans and are never held
+// at all.
+enum PcapStep
+    // The first four octets: the magic, and with it the format.
+    PcapStepFront
+    // The other twenty octets of a classic file header.
+    PcapStepClassicHeader
+    // A classic record's sixteen-octet header.
+    PcapStepClassicRecord
+    // A classic record's saved octets, handed back as spans.
+    PcapStepRecordPayload
+    // A pcapng block's type and total length.
+    PcapStepNgPrefix
+    // A pcapng block's body, held whole and then decoded.
+    PcapStepNgBody
+    // A packet block's or a custom block's own header.
+    PcapStepNgPacketHead
+    // A packet's or a custom block's octets, handed back as spans.
+    PcapStepNgPayload
+    // A block's padding, its options, and its trailing total length.
+    PcapStepNgTail
+    // A block this package does not decode, stepped over.
+    PcapStepNgSkip
+
+// Everything a call carries from one step to the next.
+//
+// The fields are `var` because this is a state machine's state and a
+// plain struct is a reference, so a helper that writes one of them is
+// writing the caller's.  The published `PcapReader` is immutable by
+// field, so its state is copied in here at the top of a call and
+// built back into a new reader at the bottom.
+struct PcapWork
+    // How far into the chunk being fed this call has got.  Every
+    // helper advances it, and it is a field rather than a parameter
+    // because a `var Int` parameter is written locally and the
+    // caller's copy is not changed — a list reaches its caller and a
+    // count does not.  See the filing
+    // `language/a-scalar-var-parameter-does-not-write-back-to-its-caller`.
+    var at: Int
+    // What is being read.
+    var step: PcapStep
+    // The octets of the unit being read, for a buffered step.
+    var pending: [u8]
+    // How many octets of the stream have gone by.  The offset every
+    // `PcapError` and every span's `stream_at` is measured in.
+    var consumed: Int
+    // The caller's limits, which bound every buffer above.
+    var limits: PcapLimits
+    // The interfaces of the current section, in identifier order.
+    var interfaces: [PcapngInterface]
+    // The format, once the first four octets have said.
+    var format: ?PcapFormat
+    // The byte order of the current section.
+    var ord: ?PcapByteOrder
+    // A classic file's header, which is also its one interface.
+    var classic: ?PcapFileHeader
+    // The current section.
+    var section: ?PcapngSection
+    // How many octets of the body being streamed are still to come.
+    var left: Int
+    // How many octets the current buffered unit holds, or, while a
+    // body is streaming, how long the tail that follows it will be.
+    var unit: Int
+    // Where the current block starts in the stream, how long the file
+    // said it is, and what kind of block it is.
+    var block_at: Int
+    var block_total: Int
+    var block_kind: PcapngBlockType
+    // How many padding octets a tail region holds before the options
+    // that follow it.
+    var tail_pad: Int
+
+// An options list with nothing in it: what a block that carries no
+// options reports when its body ends.
+fn empty_options() -> [PcapngOption]
+    []
+
+// The order fields are read in, once something has established one.
+// The fallback is unreachable: every step that reads a field is
+// entered from a step that read the magic.
+fn ord_of(w: PcapWork) -> PcapByteOrder
+    match w.ord
+        Some(o) => o
+        // cov: skip — every step that reads a field is entered after the magic was read
+        None    => PcapLittleEndian
+
+// The order a section's Byte-Order Magic establishes, or `None` when
+// the four octets are not 0x1A2B3C4D either way round.  The one read
+// in the format that cannot be done IN an order.
+fn magic_order_in(v: [u8]) -> ?PcapByteOrder
+    if list.len(v) < 12
+        // cov: skip — the one caller holds twelve octets before it asks
+        return None
+    if (pcapbyte.read_u32(v, 8, PcapBigEndian) ?? 0) == 439041101
+        return Some(PcapBigEndian)
+    if (pcapbyte.read_u32(v, 8, PcapLittleEndian) ?? 0) == 439041101
+        return Some(PcapLittleEndian)
+    None
+
+// Whether a block's twelve prefix octets are a Section Header Block's.
+//
+// The Section Header Block type is a palindrome, which is not an
+// accident: it is what lets the block that states a section's byte
+// order be recognised before that order is known.
+fn is_section_prefix(v: [u8]) -> Bool
+    match pcapngblock.block_type(pcapbyte.read_u32(v, 0, PcapBigEndian) ?? 0)
+        PcapngSectionHeader => true
+        _                   => false
+
+// The four octets a refused Byte-Order Magic held, read as a number
+// so that a log can show them.
+fn block_bom(v: [u8]) -> Int
+    pcapbyte.read_u32(v, 8, PcapBigEndian) ?? 0
+
+// Whether this step holds its octets until it has them all.
+fn is_buffered(s: PcapStep) -> Bool
+    match s
+        PcapStepFront         => true
+        PcapStepClassicHeader => true
+        PcapStepClassicRecord => true
+        PcapStepNgPrefix      => true
+        PcapStepNgBody        => true
+        PcapStepNgPacketHead  => true
+        PcapStepNgTail        => true
+        _                     => false
+
+// Whether this step hands its octets straight back as spans.  A
+// payload is the one thing in a capture file this package will not
+// hold.
+fn is_streamed(s: PcapStep) -> Bool
+    match s
+        PcapStepRecordPayload => true
+        PcapStepNgPayload     => true
+        _                     => false
+
+// Whether the octets still to come are counted in `left`.  True for
+// the streaming steps and for the one that steps over a block, which
+// counts them the same way although nothing comes back.
+fn counted_in_left(s: PcapStep) -> Bool
+    match s
+        PcapStepRecordPayload => true
+        PcapStepNgPayload     => true
+        PcapStepNgSkip        => true
+        _                     => false
+
+// The steps that mean "between units, holding nothing", where a
+// stream may end and be a whole capture.  Everything else is a
+// truncation, which is the one thing a reader that was never told the
+// stream ended cannot tell from a prefix.
+fn is_between_blocks(s: PcapStep) -> Bool
+    match s
+        PcapStepFront         => true
+        PcapStepClassicRecord => true
+        PcapStepNgPrefix      => true
+        _                     => false
+
+// The streaming step a buffered one hands over to.
+fn payload_step_of(s: PcapStep) -> PcapStep
+    match s
+        PcapStepClassicRecord => PcapStepRecordPayload
+        _                     => PcapStepNgPayload
+
+// Whether this block kind is the one that carries private data.
+fn is_custom(k: PcapngBlockType) -> Bool
+    match k
+        PcapngCustom(_) => true
+        _               => false
+
+// How many octets of a payload-carrying block are read before its
+// octets begin, counted from the block's own first octet and
+// including the twelve the prefix step has already taken: an Enhanced
+// Packet Block's five fields, or nothing at all for a Simple Packet
+// Block and a Custom Block, whose one field is the last four octets
+// of the prefix.
+//
+// Getting this wrong by four is how a reader eats the first four
+// octets of every Simple Packet Block's packet and hands back a
+// frame that is one field short.
+fn head_length_of(k: PcapngBlockType) -> Int
+    match k
+        PcapngEnhancedPacket => 28
+        _                    => 12
+
+// One interface of the current section, or `None`.
+fn work_interface(w: PcapWork, id: Int) -> ?PcapngInterface
+    if id < 0 or id >= list.len(w.interfaces)
+        // cov: skip — the one caller asks for interface zero after the section proved it has one
+        return None
+    let i = w.interfaces[id]
+    Some(i)
+
+// One interface's snapshot length, or zero — the format's "no limit"
+// — when this section has described no such interface.
+fn work_snap(w: PcapWork, id: Int) -> Int
+    match work_interface(w, id)
+        Some(i) => i.snap_length
+        // cov: skip — an identifier the one caller has already disproved is the only way here
+        None    => 0
+
+// A classic file's one link type, which its file header states for
+// the whole file.
+fn classic_link_of(h: PcapFileHeader, interface_id: Int) -> ?PcapLinkType
+    if interface_id != 0
+        return None
+    Some(h.link_type)
+
+// A classic file's one resolution, from the magic.
+fn classic_resolution_of(h: PcapFileHeader, interface_id: Int) -> ?PcapResolution
+    if interface_id != 0
+        return None
+    Some(pcaphdr.header_resolution(h))
+
+// A classic file's one snapshot length.
+fn classic_snap_of(h: PcapFileHeader, interface_id: Int) -> ?Int
+    if interface_id != 0
+        return None
+    Some(h.snap_length)
+
+// The reader a call is given, as work to walk.
+fn work_of(r: PcapReader) -> PcapWork
+    PcapWork {
+        at: 0,
+        step: r.step,
+        pending: r.pending[:],
+        consumed: r.consumed,
+        limits: r.limits,
+        interfaces: r.interfaces[:],
+        format: r.format,
+        ord: r.ord,
+        classic: r.classic,
+        section: r.section,
+        left: r.left,
+        unit: r.unit,
+        block_at: r.block_at,
+        block_total: r.block_total,
+        block_kind: r.block_kind,
+        tail_pad: r.tail_pad }
+
+// The reader a call hands back.
+fn reader_of(w: PcapWork) -> PcapReader
+    PcapReader {
+        limits: w.limits,
+        pending: w.pending,
+        consumed: w.consumed,
+        interfaces: w.interfaces,
+        step: w.step,
+        format: w.format,
+        ord: w.ord,
+        classic: w.classic,
+        section: w.section,
+        left: w.left,
+        unit: w.unit,
+        block_at: w.block_at,
+        block_total: w.block_total,
+        block_kind: w.block_kind,
+        tail_pad: w.tail_pad }
+
+// ── What an interface is, when the section is a pcapng one ──────────
+
+// The link type an interface in the current section carries.  `None`
+// when this section never described it, which is what makes a packet
+// block naming the wrong interface a thing a caller can see rather
+// than a link type read out of an unrelated block.
+fn section_link(r: PcapReader, id: Int) -> ?PcapLinkType
+    match interface_of(r, id)
+        Some(i) => Some(i.link_type)
+        None    => None
+
+// How big one tick of an interface's timestamps is, from its
+// `if_tsresol` option.
+fn section_resolution(r: PcapReader, id: Int) -> ?PcapResolution
+    match interface_of(r, id)
+        Some(i) => Some(i.resolution)
+        None    => None
+
+// How many seconds an interface adds to every one of its timestamps,
+// from `if_tsoffset`.  Zero when there is no such interface, which is
+// what makes the answer safe to hand to `pcapts.to_unix` without
+// asking first whether the interface exists.
+fn section_offset(r: PcapReader, id: Int) -> Int
+    match interface_of(r, id)
+        Some(i) => i.offset_seconds
+        None    => 0
+
+// The snapshot length an interface states.
+fn section_snap(r: PcapReader, id: Int) -> ?Int
+    match interface_of(r, id)
+        Some(i) => Some(i.snap_length)
+        None    => None
+
+// ── Moving between units ────────────────────────────────────────────
+
+// Waiting for the next classic record header, with nothing held.
+fn enter_record(var w: PcapWork)
+    w.step = PcapStepClassicRecord
+    w.unit = 16
+    w.pending = []
+
+// Waiting for the next pcapng block's type and total length.
+fn enter_block(var w: PcapWork)
+    w.step = PcapStepNgPrefix
+    w.unit = 12
+    w.pending = []
+    w.left = 0
+    w.tail_pad = 0
+
+// A block's octets are over: what follows is its padding, its
+// options and its trailing copy of the block total length.
+fn enter_tail(var w: PcapWork, unit: Int)
+    w.step = PcapStepNgTail
+    w.unit = unit
+    w.pending = []
+    w.tail_pad = 0
+
+// A payload-carrying block's own header is about to be read.
+fn enter_packet_head(var w: PcapWork)
+    w.step = PcapStepNgPacketHead
+    w.unit = head_length_of(w.block_kind)
+
+// Whether the interface a packet block names is one this section
+// described.  Identifiers are per-section and start at zero, so a
+// block naming interface 1 in a section with one interface is naming
+// the next section's.
+fn interface_ok(w: PcapWork, id: Int) -> Result<Bool, PcapError>
+    if list.len(w.interfaces) == 0
+        return Err(PcapNoInterface(w.block_at))
+    if id >= list.len(w.interfaces)
+        return Err(PcapNoSuchInterface(w.block_at, id))
+    Ok(true)
+
+// A packet's or a custom block's octets are about to arrive.  A
+// length of zero ends the body immediately, because the format allows
+// an empty one and a caller must still see the pair of events.
+fn open_payload(var w: PcapWork, var events: [PcapEvent], length: Int,
+                tail_unit: Int) -> Result<Bool, PcapError>
+    w.left = length
+    w.unit = tail_unit
+    w.step = payload_step_of(w.step)
+    if length == 0
+        return finish_body(var w, var events)
+    Ok(true)
+
+// The last octet of a body has gone by.  A classic record and a
+// custom block end here; a pcapng packet still has its options to
+// come, so it does not.
+fn finish_body(var w: PcapWork, var events: [PcapEvent]) -> Result<Bool, PcapError>
+    if w.step == PcapStepRecordPayload
+        let none = empty_options()
+        list.push(events, PcapBodyDone(none))
+        enter_record(var w)
+        return Ok(true)
+    enter_tail(var w, w.unit)
+    Ok(true)
+
+// ── Opening the three blocks that carry octets ──────────────────────
+
+// The captured length of a Simple Packet Block, derived the only way
+// the format allows: from the block's own length, clamped by the
+// original length and by the interface's snapshot length.  A snapshot
+// length of zero means no limit, and the subtraction below is what
+// makes the number exact when the packet was not cut.
+fn simple_captured(w: PcapWork, orig: Int, cand: Int) -> Int
+    var cap = orig
+    let snap = work_snap(w, 0)
+    if snap > 0 and snap < cap
+        cap = snap
+    if cap > cand
+        cap = cand
+    cap
+
+// A Simple Packet Block, whose captured length the block does not
+// state.  The spans add up to the derived number and the padding it
+// could not be told apart from is left in the block's tail.
+fn open_simple(var w: PcapWork, var events: [PcapEvent], orig: Int,
+               cand: Int) -> Result<Bool, PcapError>
+    let cap = simple_captured(w, orig, cand)
+    let p = pcaphdr.packet(0, pcapts.timestamp(0), cap, orig, w.block_at + 12,
+                           PcapFromSimpleBlock)
+    list.push(events, PcapPacketStart(p))
+    w.tail_pad = 0
+    open_payload(var w, var events, cap, cand - cap + 4)
+
+fn simple_head(var w: PcapWork, var events: [PcapEvent]) -> Result<Bool, PcapError>
+    let orig = pcapbyte.read_u32(w.pending, 8, ord_of(w)) ?? 0
+    let cand = w.block_total - 16
+    if cand > w.limits.max_captured
+        return Err(PcapCapturedTooLarge(w.block_at, cand, w.limits.max_captured))
+    match interface_ok(w, 0)
+        Err(e) => Err(e)
+        Ok(_)  => open_simple(var w, var events, orig, cand)
+
+// An Enhanced Packet Block, whose header states both lengths and the
+// interface its octets belong to.
+fn open_enhanced(var w: PcapWork, var events: [PcapEvent], interface_id: Int, high: Int, low: Int,
+                 cap: Int, orig: Int) -> Result<Bool, PcapError>
+    let p = pcaphdr.packet(interface_id, pcapts.from_halves(high, low), cap, orig,
+                           w.block_at + 28, PcapFromEnhancedBlock)
+    list.push(events, PcapPacketStart(p))
+    w.tail_pad = pcapngopt.padding_for(cap)
+    open_payload(var w, var events, cap, w.block_total - 28 - cap)
+
+fn enhanced_head(var w: PcapWork, var events: [PcapEvent]) -> Result<Bool, PcapError>
+    let o = ord_of(w)
+    let interface_id = pcapbyte.read_u32(w.pending, 8, o) ?? 0
+    let high = pcapbyte.read_u32(w.pending, 12, o) ?? 0
+    let low = pcapbyte.read_u32(w.pending, 16, o) ?? 0
+    let cap = pcapbyte.read_u32(w.pending, 20, o) ?? 0
+    let orig = pcapbyte.read_u32(w.pending, 24, o) ?? 0
+    if cap > orig
+        return Err(PcapCapturedExceedsOriginal(w.block_at, cap, orig))
+    if cap > w.limits.max_captured
+        return Err(PcapCapturedTooLarge(w.block_at, cap, w.limits.max_captured))
+    // The block cannot be smaller than its own framing: twenty-eight
+    // octets of header, the octets it says it captured, the padding
+    // that aligns them, and the four-octet trailing copy of the total
+    // length.  The options area between them is optional — a block
+    // with no options has none at all, not a lone `opt_endofopt` — so
+    // anything smaller than this is short whatever it meant to carry.
+    if w.block_total < cap + 32 + pcapngopt.padding_for(cap)
+        return Err(PcapBadBlockLength(w.block_at, w.block_total))
+    match interface_ok(w, interface_id)
+        Err(e) => Err(e)
+        Ok(_)  => open_enhanced(var w, var events, interface_id, high, low, cap, orig)
+
+// A Custom Block, whose data length is the block's total length minus
+// everything the format puts around it.  There is no way to tell the
+// data from the padding the block wrote after it, so the padding is
+// part of what a caller is handed.
+fn custom_head(var w: PcapWork, var events: [PcapEvent], copiable: Bool) -> Result<Bool, PcapError>
+    if w.block_total < 16
+        // cov: skip — a block shorter than sixteen octets is refused before it is dispatched
+        return Err(PcapBadBlockLength(w.block_at, w.block_total))
+    let enterprise = pcapbyte.read_u32(w.pending, 8, ord_of(w)) ?? 0
+    let c = pcapngblock.custom(enterprise, copiable, w.block_total - 16, w.block_at + 12)
+    list.push(events, PcapCustomStart(c))
+    w.tail_pad = 0
+    open_payload(var w, var events, w.block_total - 16, 4)
+
+fn ng_packet_head_done(var w: PcapWork, var events: [PcapEvent]) -> Result<Bool, PcapError>
+    match w.block_kind
+        PcapngEnhancedPacket   => enhanced_head(var w, var events)
+        PcapngSimplePacket     => simple_head(var w, var events)
+        PcapngCustom(copiable) => custom_head(var w, var events, copiable)
+        // cov: skip — only the packet-carrying kinds and a custom block are dispatched here
+        _                      => Ok(true)
+
+// ── Decoding the blocks that are held whole ─────────────────────────
+
+fn section_body(var w: PcapWork, var events: [PcapEvent], body: [u8],
+                body_at: Int) -> Result<Bool, PcapError>
+    match pcapngblock.parse_section(body, body_at)
+        Err(e) =>
+            return Err(e)
+        Ok(s)  =>
+            if list.len(s.options) > w.limits.max_options
+                return Err(PcapTooManyOptions(w.block_at, w.limits.max_options))
+            w.section = Some(s)
+            w.interfaces = []
+            list.push(events, PcapSection(s))
+    enter_tail(var w, 4)
+    Ok(true)
+
+fn interface_body(var w: PcapWork, var events: [PcapEvent], body: [u8],
+                  body_at: Int) -> Result<Bool, PcapError>
+    let id = list.len(w.interfaces)
+    if id >= w.limits.max_interfaces
+        return Err(PcapTooManyOptions(w.block_at, w.limits.max_interfaces))
+    match pcapngblock.parse_interface(body, ord_of(w), id, w.limits.max_options, body_at)
+        Err(e) =>
+            return Err(e)
+        Ok(i)  =>
+            list.push(w.interfaces, i)
+            list.push(events, PcapInterface(i))
+    enter_tail(var w, 4)
+    Ok(true)
+
+fn names_body(var w: PcapWork, var events: [PcapEvent], body: [u8],
+              body_at: Int) -> Result<Bool, PcapError>
+    match pcapngblock.parse_name_resolution(body, ord_of(w), w.limits.max_options, body_at)
+        Err(e) =>
+            return Err(e)
+        Ok(n)  => list.push(events, PcapNames(n))
+    enter_tail(var w, 4)
+    Ok(true)
+
+fn stats_body(var w: PcapWork, var events: [PcapEvent], body: [u8],
+              body_at: Int) -> Result<Bool, PcapError>
+    match pcapngblock.parse_statistics(body, ord_of(w), w.limits.max_options, body_at)
+        Err(e) =>
+            return Err(e)
+        Ok(s)  => list.push(events, PcapStatistics(s))
+    enter_tail(var w, 4)
+    Ok(true)
+
+fn ng_body_done(var w: PcapWork, var events: [PcapEvent]) -> Result<Bool, PcapError>
+    let body_at = w.block_at + 8
+    let body = w.pending
+    match w.block_kind
+        PcapngSectionHeader        => section_body(var w, var events, body, body_at)
+        PcapngInterfaceDescription => interface_body(var w, var events, body, body_at)
+        PcapngNameResolution       => names_body(var w, var events, body, body_at)
+        PcapngInterfaceStatistics  => stats_body(var w, var events, body, body_at)
+        // cov: skip — only the four kinds this package decodes whole are dispatched here
+        _                          => Ok(true)
+
+// ── A block's tail ──────────────────────────────────────────────────
+
+// A block's body is over: the next block's type and total length.
+fn end_block(var w: PcapWork) -> Result<Bool, PcapError>
+    enter_block(var w)
+    Ok(true)
+
+// The end of a packet block that carries no options.
+fn tail_done(var w: PcapWork, var events: [PcapEvent]) -> Result<Bool, PcapError>
+    let none = empty_options()
+    list.push(events, PcapBodyDone(none))
+    end_block(var w)
+
+// An Enhanced Packet Block's options, which the format writes AFTER
+// its octets and which therefore arrive after the payload they
+// describe.
+fn tail_options(var w: PcapWork, var events: [PcapEvent],
+                o: PcapByteOrder) -> Result<Bool, PcapError>
+    let tail_begin = w.consumed - list.len(w.pending)
+    let area = list.slice(w.pending, w.tail_pad, list.len(w.pending) - 4)
+    match pcapngopt.parse_options(area, o, w.limits.max_options, tail_begin + w.tail_pad)
+        Err(e)   => Err(e)
+        Ok(opts) =>
+            list.push(events, PcapBodyDone(opts))
+            end_block(var w)
+
+// A block's trailing copy of its own total length, which is what lets
+// a file be walked backwards.  A file whose two copies disagree is a
+// file where one of the two walks reads different blocks.
+fn ng_tail_done(var w: PcapWork, var events: [PcapEvent]) -> Result<Bool, PcapError>
+    let o = ord_of(w)
+    let trailing = pcapbyte.read_u32(w.pending, list.len(w.pending) - 4, o) ?? 0
+    if trailing != w.block_total
+        return Err(PcapLengthMismatch(w.block_at, w.block_total, trailing))
+    match w.block_kind
+        PcapngEnhancedPacket => tail_options(var w, var events, o)
+        PcapngSimplePacket   => tail_done(var w, var events)
+        PcapngCustom(_)      => tail_done(var w, var events)
+        _                    => end_block(var w)
+
+// ── Opening and closing the units that start a file or a block ──────
+
+// The first four octets were one of the four classic magic numbers.
+// They fix the byte order, and twenty more octets finish the header.
+//
+// The format is settled here rather than re-derived from the octets:
+// a magic number this package accepts IS a classic file, and the four
+// swapped spellings exist precisely so that a reader can tell.
+fn classic_after_magic(var w: PcapWork, m: PcapMagic) -> Result<Bool, PcapError>
+    w.format = Some(PcapFormatClassic)
+    w.ord = Some(pcaphdr.magic_order(m))
+    // The magic stays in `pending`: a classic file header is read as
+    // its own twenty-four octets, magic included, and the unit is the
+    // whole header.  Four of those twenty-four have arrived, so the
+    // buffered step takes twenty more and the header decodes from the
+    // front, where `pcaphdr.header_from` looks for its version fields.
+    w.step = PcapStepClassicHeader
+    w.unit = 24
+    Ok(true)
+
+// The first four octets were not a classic magic number.  If they are
+// the Section Header Block type the stream is pcapng, whose byte order
+// is a block away; anything else is not a capture file at all.
+//
+// That last case is refused HERE and not twelve octets later: the
+// caller has handed over everything the answer needed, and a reader
+// that waited for the rest of a block would report a file that is not
+// a capture as a file with a bad one.
+fn ng_or_bad(var w: PcapWork) -> Result<Bool, PcapError>
+    let word = pcapbyte.read_u32(w.pending, 0, PcapBigEndian) ?? 0
+    match pcapngblock.block_type(word)
+        PcapngSectionHeader =>
+            w.format = Some(PcapFormatNg)
+            // The four octets just read ARE the first four of the
+            // block's twelve-octet prefix, so they stay in `pending`
+            // and this step waits for the eight that finish it.  The
+            // type was read in one order and is the same word either
+            // way round — `0A 0D 0D 0A` is a palindrome — so nothing
+            // here has to know which order the section will turn out
+            // to state.
+            w.step = PcapStepNgPrefix
+            w.unit = 12
+            w.left = 0
+            w.tail_pad = 0
+            Ok(true)
+        _                   => Err(PcapBadMagic(w.consumed - 4, word))
+
+fn front_done(var w: PcapWork, var events: [PcapEvent]) -> Result<Bool, PcapError>
+    match pcaphdr.magic_of(w.pending)
+        Ok(m)  => classic_after_magic(var w, m)
+        Err(_) => ng_or_bad(var w)
+
+fn classic_header_done(var w: PcapWork, var events: [PcapEvent]) -> Result<Bool, PcapError>
+    match pcaphdr.parse_file_header(w.pending)
+        Err(e) =>
+            return Err(e)
+        Ok(h)  =>
+            w.classic = Some(h)
+            let ev = PcapClassicFile(h)
+            list.push(events, ev)
+    enter_record(var w)
+    Ok(true)
+
+fn classic_record_done(var w: PcapWork, var events: [PcapEvent]) -> Result<Bool, PcapError>
+    let record_at = w.consumed - 16
+    let o = ord_of(w)
+    let seconds = pcapbyte.read_u32(w.pending, 0, o) ?? 0
+    let fraction = pcapbyte.read_u32(w.pending, 4, o) ?? 0
+    let cap = pcapbyte.read_u32(w.pending, 8, o) ?? 0
+    let orig = pcapbyte.read_u32(w.pending, 12, o) ?? 0
+    if cap > orig
+        return Err(PcapCapturedExceedsOriginal(record_at, cap, orig))
+    if cap > w.limits.max_captured
+        return Err(PcapCapturedTooLarge(record_at, cap, w.limits.max_captured))
+    match w.classic
+        Some(h) =>
+            let t = pcapts.from_classic(seconds, fraction, pcaphdr.header_resolution(h))
+            let p = pcaphdr.packet(0, t, cap, orig, record_at + 16, PcapFromClassicRecord)
+            list.push(events, PcapPacketStart(p))
+            open_payload(var w, var events, cap, 0)
+        // cov: skip — a record is only read after the header that set classic was decoded
+        None    => Ok(true)
+
+// The first block of a pcapng stream, which is the Section Header
+// Block and the only place a byte order can come from.
+fn ng_first_block(var w: PcapWork, var events: [PcapEvent],
+                  block_at: Int) -> Result<Bool, PcapError>
+    match magic_order_in(w.pending)
+        Some(o) =>
+            w.ord = Some(o)
+            ng_block_of(var w, var events, o, block_at)
+        None    => Err(PcapBadByteOrderMagic(block_at + 8, block_bom(w.pending)))
+
+// A block whose byte order is already known: read its framing, check
+// that it is walkable, and send it where its type points.
+fn ng_block_of(var w: PcapWork, var events: [PcapEvent], o: PcapByteOrder,
+               block_at: Int) -> Result<Bool, PcapError>
+    let kind = pcapngblock.block_type(pcapbyte.read_u32(w.pending, 0, o) ?? 0)
+    let total = pcapbyte.read_u32(w.pending, 4, o) ?? 0
+    // Sixteen and not twelve: a block is its framing, a body and the
+    // trailing copy of its length, and the twelve-octet version of
+    // that walk is a block whose body is nothing and whose trailing
+    // length is behind the octets already taken.
+    if total < 16 or total % 4 != 0
+        return Err(PcapBadBlockLength(block_at, total))
+    w.block_at = block_at
+    w.block_total = total
+    w.block_kind = kind
+    dispatch_block(var w, var events)
+
+fn ng_prefix_done(var w: PcapWork, var events: [PcapEvent]) -> Result<Bool, PcapError>
+    let block_at = w.consumed - 12
+    // A Section Header Block states its OWN byte order, and a file may
+    // hold several, so the order the last section used is not the
+    // order this block's length field is written in.  Its type is a
+    // palindrome, which is what makes it recognisable before the order
+    // is known: read either way round it names the same block.  The
+    // order is then taken from its Byte-Order Magic before its total
+    // length is read — reading that length in the previous section's
+    // order is how a mid-file section change becomes a length of
+    // 0x1C000000.
+    if is_section_prefix(w.pending)
+        return ng_first_block(var w, var events, block_at)
+    match w.ord
+        Some(o) => ng_block_of(var w, var events, o, block_at)
+        // cov: skip — with no order the pending octets are a section prefix, taken above
+        None    => ng_first_block(var w, var events, block_at)
+
+// Where a block goes: buffered whole and decoded, streamed if it
+// carries octets this package hands on, or stepped over.
+fn dispatch_block(var w: PcapWork, var events: [PcapEvent]) -> Result<Bool, PcapError>
+    if not pcapngblock.is_decoded(w.block_kind)
+        let b = pcapngblock.block(w.block_kind, w.block_total, w.block_at)
+        list.push(events, PcapSkipped(b))
+        w.left = w.block_total - 16
+        w.step = PcapStepNgSkip
+        w.pending = []
+        return Ok(true)
+    if pcapngblock.carries_packet(w.block_kind) or is_custom(w.block_kind)
+        enter_packet_head(var w)
+        return Ok(true)
+    if w.block_total > w.limits.max_block
+        return Err(PcapBlockTooLarge(w.block_at, w.block_total, w.limits.max_block))
+    w.step = PcapStepNgBody
+    w.unit = w.block_total - 12
+    // The four octets the prefix took are the first four of the body
+    // — a section header's Byte-Order Magic, and the first field of
+    // every other block the reader decodes whole.  Holding them over
+    // is what makes the body a block's body and not the tail of its
+    // framing.
+    w.pending = list.slice(w.pending, 8, 12)
+    Ok(true)
+
+fn complete_unit(var w: PcapWork, var events: [PcapEvent]) -> Result<Bool, PcapError>
+    match w.step
+        PcapStepFront         => front_done(var w, var events)
+        PcapStepClassicHeader => classic_header_done(var w, var events)
+        PcapStepClassicRecord => classic_record_done(var w, var events)
+        PcapStepNgPrefix      => ng_prefix_done(var w, var events)
+        PcapStepNgBody        => ng_body_done(var w, var events)
+        PcapStepNgPacketHead  => ng_packet_head_done(var w, var events)
+        PcapStepNgTail        => ng_tail_done(var w, var events)
+        // cov: skip — only the buffered steps reach this, and they are the seven arms above
+        _                     => Ok(true)
+
+// ── One turn of the machine ─────────────────────────────────────────
+
+// Take as much of the current unit from the chunk as the chunk holds.
+// `Ok(false)` is "nothing more this step can do", which is a prefix
+// and not a fault.
+fn buffered_step(var w: PcapWork, chunk: [u8], var events: [PcapEvent]) -> Result<Bool, PcapError>
+    if list.len(w.pending) == w.unit
+        return complete_unit(var w, var events)
+    let n = list.len(chunk)
+    if w.at >= n
+        return Ok(false)
+    var take = w.unit - list.len(w.pending)
+    if take > n - w.at
+        take = n - w.at
+    let piece = list.slice(chunk, w.at, w.at + take)
+    list.append(w.pending, piece)
+    w.at = w.at + take
+    w.consumed = w.consumed + take
+    Ok(true)
+
+fn streamed_step(var w: PcapWork, chunk: [u8], var events: [PcapEvent]) -> Result<Bool, PcapError>
+    if w.left == 0
+        return finish_body(var w, var events)
+    let n = list.len(chunk)
+    if w.at >= n
+        return Ok(false)
+    var take = w.left
+    if take > n - w.at
+        take = n - w.at
+    let sp = pcaphdr.span(w.at, take, w.consumed)
+    list.push(events, PcapBytes(sp))
+    w.at = w.at + take
+    w.left = w.left - take
+    w.consumed = w.consumed + take
+    Ok(true)
+
+// OCTETS ARE CONSUMED IN THE ORDER THEY ARE TAKEN.  `w.consumed` is
+// advanced by every step, before the next one looks at it, because it
+// is both the offset a span reports and the offset a refusal is
+// measured from.
+fn skip_step(var w: PcapWork, chunk: [u8]) -> Result<Bool, PcapError>
+    if w.left == 0
+        enter_tail(var w, 4)
+        return Ok(true)
+    let n = list.len(chunk)
+    if w.at >= n
+        return Ok(false)
+    var take = w.left
+    if take > n - w.at
+        take = n - w.at
+    w.at = w.at + take
+    w.left = w.left - take
+    w.consumed = w.consumed + take
+    Ok(true)
+
+fn step_once(var w: PcapWork, chunk: [u8], var events: [PcapEvent]) -> Result<Bool, PcapError>
+    if is_buffered(w.step)
+        return buffered_step(var w, chunk, var events)
+    if is_streamed(w.step)
+        return streamed_step(var w, chunk, var events)
+    skip_step(var w, chunk)
 
 // A snapshot length of 262144, a block of 16 MiB, 1024 options and
 // 256 interfaces.
@@ -218,7 +1027,11 @@ pub struct PcapReader
 //     println("${pcapread.default_limits().max_interfaces}")    // 256
 // ```
 pub fn default_limits() -> PcapLimits
-    todo("pcapfile-nv.pcapread.default_limits")
+    PcapLimits {
+        max_captured: 262144,
+        max_block: 16777216,
+        max_options: 1024,
+        max_interfaces: 256 }
 
 // A snapshot length of 2048, a block of 8 KiB, 32 options and 4
 // interfaces.
@@ -235,7 +1048,11 @@ pub fn default_limits() -> PcapLimits
 //     println("${pcapread.embedded_limits().max_captured}")     // 2048
 // ```
 pub fn embedded_limits() -> PcapLimits
-    todo("pcapfile-nv.pcapread.embedded_limits")
+    PcapLimits {
+        max_captured: 2048,
+        max_block: 8192,
+        max_options: 32,
+        max_interfaces: 4 }
 
 // A reader holding nothing, which has not yet seen a magic number.
 //
@@ -251,7 +1068,23 @@ pub fn embedded_limits() -> PcapLimits
 //     println("${pcapread.pending_len(r)}")          // 0
 // ```
 pub fn reader(limits: PcapLimits) -> PcapReader
-    todo("pcapfile-nv.pcapread.reader")
+    PcapReader {
+        limits: limits,
+        pending: [],
+        consumed: 0,
+        interfaces: [],
+        step: PcapStepFront,
+        format: None,
+        ord: None,
+        classic: None,
+        section: None,
+        left: 0,
+        // Four octets: the magic, which both formats begin with.
+        unit: 4,
+        block_at: 0,
+        block_total: 0,
+        block_kind: PcapngSectionHeader,
+        tail_pad: 0 }
 
 // Adds octets and returns every event they completed.
 //
@@ -277,7 +1110,16 @@ pub fn reader(limits: PcapLimits) -> PcapReader
 //         Err(e)  => println(e.message())
 // ```
 pub fn feed(r: PcapReader, chunk: [u8]) -> Result<PcapFed, PcapError>
-    todo("pcapfile-nv.pcapread.feed")
+    var w = work_of(r)
+    var events: [PcapEvent] = []
+    var running = true
+    while running
+        match step_once(var w, chunk, var events)
+            Err(e)    =>
+                return Err(e)
+            Ok(moved) =>
+                running = moved
+    Ok(PcapFed { reader: reader_of(w), events: events, consumed: w.at })
 
 // Tells the reader the stream ended, and returns what that completed.
 //
@@ -302,7 +1144,19 @@ pub fn feed(r: PcapReader, chunk: [u8]) -> Result<PcapFed, PcapError>
 //         Err(e)  => println(e.message())
 // ```
 pub fn finish(r: PcapReader) -> Result<PcapFed, PcapError>
-    todo("pcapfile-nv.pcapread.finish")
+    var w = work_of(r)
+    let held = list.len(w.pending)
+    // Between blocks with nothing held: the file ended where a block
+    // ends, which is a complete capture however short.
+    if held == 0 and is_between_blocks(w.step)
+        var events: [PcapEvent] = []
+        list.push(events, PcapStreamEnd)
+        return Ok(PcapFed { reader: reader_of(w), events: events, consumed: 0 })
+    // A body part-way through: nothing is held, so what is missing is
+    // everything the length field promised and did not arrive.
+    if counted_in_left(w.step)
+        return Err(PcapTruncated(w.consumed, w.left, 0))
+    Err(PcapTruncated(w.consumed - held, w.unit - held, held))
 
 // Which format the reader is reading, or `None` before it has seen
 // the first four octets.
@@ -317,7 +1171,7 @@ pub fn finish(r: PcapReader) -> Result<PcapFed, PcapError>
 //         None    => println("not yet: no octets")
 // ```
 pub fn format(r: PcapReader) -> ?PcapFormat
-    todo("pcapfile-nv.pcapread.format")
+    r.format
 
 // Which way round the integers the reader is currently reading lie,
 // or `None` before the first magic number.
@@ -336,7 +1190,7 @@ pub fn format(r: PcapReader) -> ?PcapFormat
 //         None    => println("not yet: no magic")
 // ```
 pub fn order(r: PcapReader) -> ?PcapByteOrder
-    todo("pcapfile-nv.pcapread.order")
+    r.ord
 
 // How many octets this reader has consumed since it was made.
 //
@@ -351,7 +1205,7 @@ pub fn order(r: PcapReader) -> ?PcapByteOrder
 //     println("${pcapread.offset(pcapread.reader(pcapread.default_limits()))}")
 // ```
 pub fn offset(r: PcapReader) -> Int
-    todo("pcapfile-nv.pcapread.offset")
+    r.consumed
 
 // How many octets the reader is holding onto.
 //
@@ -367,7 +1221,7 @@ pub fn offset(r: PcapReader) -> Int
 //     println("${pcapread.pending_len(pcapread.reader(pcapread.default_limits()))}")
 // ```
 pub fn pending_len(r: PcapReader) -> Int
-    todo("pcapfile-nv.pcapread.pending_len")
+    list.len(r.pending)
 
 // How many more octets the reader needs before it can produce
 // anything, or `None` when it cannot say.
@@ -389,7 +1243,13 @@ pub fn pending_len(r: PcapReader) -> Int
 //         None    => println("read what you like")
 // ```
 pub fn needs(r: PcapReader) -> ?Int
-    todo("pcapfile-nv.pcapread.needs")
+    match r.step
+        PcapStepRecordPayload => Some(r.left)
+        PcapStepNgPayload     => Some(r.left)
+        PcapStepNgSkip        => Some(r.left)
+        PcapStepNgBody        => Some(r.unit - list.len(r.pending))
+        PcapStepNgTail        => Some(r.unit - list.len(r.pending))
+        _                     => None
 
 // Whether a packet or a custom block is part-way through: a
 // `PcapPacketStart` has been produced and its `PcapBodyDone` has not.
@@ -405,7 +1265,7 @@ pub fn needs(r: PcapReader) -> ?Int
 //     println("${pcapread.body_open(pcapread.reader(pcapread.default_limits()))}")
 // ```
 pub fn body_open(r: PcapReader) -> Bool
-    todo("pcapfile-nv.pcapread.body_open")
+    is_streamed(r.step)
 
 // The interfaces of the section the reader is in, in identifier
 // order.
@@ -422,7 +1282,9 @@ pub fn body_open(r: PcapReader) -> Bool
 //     println("${list.len(pcapread.interfaces(pcapread.reader(pcapread.default_limits())))}")
 // ```
 pub fn interfaces(r: PcapReader) -> [PcapngInterface]
-    todo("pcapfile-nv.pcapread.interfaces")
+    // A copy: the reader keeps its interface table and hands the
+    // caller nothing it could write.
+    r.interfaces[:]
 
 // The interface a packet's `interface_id` names, or `None` when the
 // current section never described it.
@@ -438,7 +1300,10 @@ pub fn interfaces(r: PcapReader) -> [PcapngInterface]
 //         None    => println("no such interface in this section")
 // ```
 pub fn interface_of(r: PcapReader, interface_id: Int) -> ?PcapngInterface
-    todo("pcapfile-nv.pcapread.interface_of")
+    if interface_id < 0 or interface_id >= list.len(r.interfaces)
+        return None
+    let found = r.interfaces[interface_id]
+    Some(found)
 
 // What the captured octets of a packet on this interface are, or
 // `None` before the reader knows.
@@ -459,7 +1324,9 @@ pub fn interface_of(r: PcapReader, interface_id: Int) -> ?PcapngInterface
 //         None    => println("not yet: no header and no interface")
 // ```
 pub fn link_type(r: PcapReader, interface_id: Int) -> ?PcapLinkType
-    todo("pcapfile-nv.pcapread.link_type")
+    match r.classic
+        Some(h) => classic_link_of(h, interface_id)
+        None    => section_link(r, interface_id)
 
 // How big one tick of a packet's timestamp is on this interface, or
 // `None` before the reader knows.
@@ -478,7 +1345,9 @@ pub fn link_type(r: PcapReader, interface_id: Int) -> ?PcapLinkType
 //         None    => println("not yet")
 // ```
 pub fn resolution(r: PcapReader, interface_id: Int) -> ?PcapResolution
-    todo("pcapfile-nv.pcapread.resolution")
+    match r.classic
+        Some(h) => classic_resolution_of(h, interface_id)
+        None    => section_resolution(r, interface_id)
 
 // How many seconds an interface adds to every one of its timestamps,
 // from `if_tsoffset`.
@@ -494,7 +1363,12 @@ pub fn resolution(r: PcapReader, interface_id: Int) -> ?PcapResolution
 //     println("${pcapread.time_offset(pcapread.reader(pcapread.default_limits()), 0)}")
 // ```
 pub fn time_offset(r: PcapReader, interface_id: Int) -> Int
-    todo("pcapfile-nv.pcapread.time_offset")
+    match r.classic
+        // A classic file header has no such field: its `thiszone` is
+        // a zone correction on the timestamps themselves, and
+        // `pcapbyte.read_i32` is what reads that.
+        Some(_) => 0
+        None    => section_offset(r, interface_id)
 
 // The snapshot length in force for an interface, or `None` before the
 // reader knows.
@@ -512,4 +1386,6 @@ pub fn time_offset(r: PcapReader, interface_id: Int) -> Int
 //         None    => println("not yet")
 // ```
 pub fn snap_length(r: PcapReader, interface_id: Int) -> ?Int
-    todo("pcapfile-nv.pcapread.snap_length")
+    match r.classic
+        Some(h) => classic_snap_of(h, interface_id)
+        None    => section_snap(r, interface_id)

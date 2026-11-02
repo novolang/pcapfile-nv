@@ -1,15 +1,10 @@
 [package]
 name        = "pcapfile-nv"
-version     = "0.0.1"
+version     = "0.1.0"
 description = "Packet capture files, read and written without a file system: classic pcap and pcapng through one feed-and-drain reader that hands back the captured octets as a span into the caller's own chunk, with the byte order taken from the magic, the link type named, the timestamp resolution exact, and a builder that turns a header and packets back into bytes."
 license     = "Apache-2.0"
 
-# An INTERFACE release: every `pub fn` body is a `todo()`, so the
-# signatures and the effect rows are published and nothing is
-# implemented.  `novo pkg publish` recognises the shape and requires
-# both the draft stability and the 0.0.x version; the first
-# implementation is the 0.1.0 published over it.
-stability   = "draft"
+stability   = "experimental"
 
 # `core`.  A capture file is the thing every reference library opens
 # for you, and opening it is exactly what this package will not do:
@@ -34,7 +29,7 @@ category    = "networking"
 tags        = ["pcap", "pcapng", "capture", "libpcap", "linktype", "tcpdump", "wireshark", "sans-io", "state-machine", "networking"]
 repository  = "https://github.com/novolang/pcapfile-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.9.0"
+novo        = ">= 0.20.2"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.

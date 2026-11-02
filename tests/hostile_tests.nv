@@ -1,0 +1,34 @@
+// hostile_tests.nv — length fields as large as a capture file can write.
+
+use std.test
+use std.list
+use pcapread
+
+// A classic little-endian header, version 2.4, snapshot length 262144,
+// Ethernet, followed by one record header with the given captured and
+// original lengths.
+fn classic(caplen: [u8], origlen: [u8]) -> [u8]
+    var out: [u8] = [0xD4 as u8, 0xC3 as u8, 0xB2 as u8, 0xA1 as u8, 2 as u8, 0 as u8, 4 as u8, 0 as u8,
+                     0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8,
+                     0 as u8, 0 as u8, 4 as u8, 0 as u8, 1 as u8, 0 as u8, 0 as u8, 0 as u8]
+    out = list.concat(out, [0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8])
+    out = list.concat(out, caplen)
+    list.concat(out, origlen)
+
+@test
+fn test_a_record_claiming_four_gigabytes_is_refused() [io]
+    let r = pcapread.reader(pcapread.default_limits())
+    let data = classic([0xFF as u8, 0xFF as u8, 0xFF as u8, 0xFF as u8],
+        [0xFF as u8, 0xFF as u8, 0xFF as u8, 0xFF as u8])
+    match pcapread.feed(r, data)
+        Err(_) => test.assert(true)
+        Ok(_)  => test.assert(false)
+
+@test
+fn test_a_section_header_claiming_four_gigabytes_is_refused() [io]
+    let r = pcapread.reader(pcapread.default_limits())
+    let data: [u8] = [0x0A as u8, 0x0D as u8, 0x0D as u8, 0x0A as u8, 0xFF as u8, 0xFF as u8, 0xFF as u8, 0xFF as u8,
+                      0x4D as u8, 0x3C as u8, 0x2B as u8, 0x1A as u8, 1 as u8, 0 as u8, 0 as u8, 0 as u8]
+    match pcapread.feed(r, data)
+        Err(_) => test.assert(true)
+        Ok(_)  => test.assert(false)

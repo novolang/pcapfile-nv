@@ -1,8 +1,6 @@
 // pcaperror.nv — every way a capture file can be refused, and the
 // offset the refusal happened at.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // A REFUSAL CARRIES AN OFFSET
 //
 // A capture file is read from the front, and a fault in one is almost
@@ -113,9 +111,40 @@ impl Error for PcapError
     // file is repaired by cutting at an offset and there is nothing
     // else useful to say about a corrupt one.
     //
-    // Panics with `not implemented` until the bodies land.
     fn message(self) -> Str
-        todo("pcapfile-nv.PcapError.message")
+        match self
+            PcapBadMagic(at, word)                              =>
+                "the four octets at ${at} are 0x${word}, and no capture file starts that way"
+            PcapTruncated(at, wanted, had)                      =>
+                "the stream ended at ${at} wanting ${wanted} more octets and holding ${had}"
+            PcapLengthMismatch(at, leading, trailing)           =>
+                "the block at ${at} leads with a length of ${leading} and trails with ${trailing}"
+            PcapBadBlockLength(at, total_length)                =>
+                "the block at ${at} says it is ${total_length} octets long, which is not a walkable block"
+            PcapBadByteOrderMagic(at, word)                     =>
+                "the section at ${at} has a byte-order magic of 0x${word}, and 0x1A2B3C4D was expected"
+            PcapBadVersion(at, major, minor)                    =>
+                "the file at ${at} is version ${major}.${minor}, which this package does not read"
+            PcapCapturedExceedsOriginal(at, captured, original) =>
+                "the record at ${at} saved ${captured} octets of a packet that was ${original}"
+            PcapCapturedTooLarge(at, captured, limit)           =>
+                "the record at ${at} claims ${captured} saved octets, above the caller's ${limit}"
+            PcapBlockTooLarge(at, total_length, limit)          =>
+                "the block at ${at} is ${total_length} octets, above the ${limit} the caller allows"
+            PcapTooManyOptions(at, limit)                       =>
+                "the block at ${at} holds more options than the ${limit} the caller allows"
+            PcapBadOption(at, code, length)                     =>
+                "the option at ${at} is code ${code} with a length of ${length}, which runs past its block"
+            PcapBadResolution(at, tsresol)                      =>
+                "the timestamp resolution ${tsresol} at ${at} describes a tick no 64-bit count can address"
+            PcapNoSuchInterface(at, interface_id)               =>
+                "the block at ${at} names interface ${interface_id}, which this section never described"
+            PcapNoInterface(at)                                 =>
+                "the block at ${at} holds a packet, and no Interface Description Block came before it"
+            PcapBadNameRecord(at, record_type, length)          =>
+                "the name record of type ${record_type} at ${at} is ${length} octets long, which it cannot be"
+            PcapUnwritable(at, what)                            =>
+                "the format cannot hold ${what}"
 
 // The offset the refusal happened at, counted from the first octet
 // the reader was ever given.
@@ -130,7 +159,23 @@ impl Error for PcapError
 //     println("${pcaperror.at(PcapTruncated(2048, 16, 3))}")   // 2048
 // ```
 pub fn at(e: PcapError) -> Int
-    todo("pcapfile-nv.pcaperror.at")
+    match e
+        PcapBadMagic(at, _)                   => at
+        PcapTruncated(at, _, _)               => at
+        PcapLengthMismatch(at, _, _)          => at
+        PcapBadBlockLength(at, _)             => at
+        PcapBadByteOrderMagic(at, _)          => at
+        PcapBadVersion(at, _, _)              => at
+        PcapCapturedExceedsOriginal(at, _, _) => at
+        PcapCapturedTooLarge(at, _, _)        => at
+        PcapBlockTooLarge(at, _, _)           => at
+        PcapTooManyOptions(at, _)             => at
+        PcapBadOption(at, _, _)               => at
+        PcapBadResolution(at, _)              => at
+        PcapNoSuchInterface(at, _)            => at
+        PcapNoInterface(at)                   => at
+        PcapBadNameRecord(at, _, _)           => at
+        PcapUnwritable(at, _)                 => at
 
 // A short stable code for metrics and logs: `"bad_magic"`,
 // `"truncated"`, `"length_mismatch"`, and so on.
@@ -145,7 +190,23 @@ pub fn at(e: PcapError) -> Int
 //     println(pcaperror.code(PcapNoInterface(28)))   // no_interface
 // ```
 pub fn code(e: PcapError) -> Str
-    todo("pcapfile-nv.pcaperror.code")
+    match e
+        PcapBadMagic(_, _)                   => "bad_magic"
+        PcapTruncated(_, _, _)               => "truncated"
+        PcapLengthMismatch(_, _, _)          => "length_mismatch"
+        PcapBadBlockLength(_, _)             => "bad_block_length"
+        PcapBadByteOrderMagic(_, _)          => "bad_byte_order_magic"
+        PcapBadVersion(_, _, _)              => "bad_version"
+        PcapCapturedExceedsOriginal(_, _, _) => "captured_exceeds_original"
+        PcapCapturedTooLarge(_, _, _)        => "captured_too_large"
+        PcapBlockTooLarge(_, _, _)           => "block_too_large"
+        PcapTooManyOptions(_, _)             => "too_many_options"
+        PcapBadOption(_, _, _)               => "bad_option"
+        PcapBadResolution(_, _)              => "bad_resolution"
+        PcapNoSuchInterface(_, _)            => "no_such_interface"
+        PcapNoInterface(_)                   => "no_interface"
+        PcapBadNameRecord(_, _, _)           => "bad_name_record"
+        PcapUnwritable(_, _)                 => "unwritable"
 
 // Whether the file simply stopped early, rather than saying something
 // impossible.
@@ -164,7 +225,9 @@ pub fn code(e: PcapError) -> Str
 //     println("${pcaperror.is_truncation(PcapNoInterface(28))}")          // false
 // ```
 pub fn is_truncation(e: PcapError) -> Bool
-    todo("pcapfile-nv.pcaperror.is_truncation")
+    match e
+        PcapTruncated(_, _, _) => true
+        _                      => false
 
 // Whether the refusal is the calling program's fault rather than the
 // file's.
@@ -183,4 +246,6 @@ pub fn is_truncation(e: PcapError) -> Bool
 //     println("${pcaperror.is_caller_fault(e)}")     // true
 // ```
 pub fn is_caller_fault(e: PcapError) -> Bool
-    todo("pcapfile-nv.pcaperror.is_caller_fault")
+    match e
+        PcapUnwritable(_, _) => true
+        _                    => false

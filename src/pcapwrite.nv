@@ -1,7 +1,5 @@
 // pcapwrite.nv — capture files as octets.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // A WRITER RETURNS OCTETS.  It does not take a file, it does not take
 // a writer and it does not print: a library does not decide for the
 // program that embeds it that something appears anywhere.  What comes
@@ -42,6 +40,14 @@
 // between the two formats — carries the original instants through
 // exactly.
 
+use pcapbyte
+use pcaperror
+use pcaphdr
+use pcaplink
+use pcapngblock
+use pcapngopt
+use pcapts
+
 // A packet on its way out: what was on the wire, and the octets that
 // were kept.
 //
@@ -81,7 +87,11 @@ pub struct PcapOutPacket
 // ```
 pub fn out_packet(interface_id: Int, t: PcapTimestamp, original_length: Int,
                   payload: [u8]) -> PcapOutPacket
-    todo("pcapfile-nv.pcapwrite.out_packet")
+    PcapOutPacket {
+        interface_id: interface_id,
+        timestamp: t,
+        original_length: original_length,
+        payload: payload }
 
 // A packet that was captured whole: the original length is the
 // payload's length.
@@ -99,7 +109,11 @@ pub fn out_packet(interface_id: Int, t: PcapTimestamp, original_length: Int,
 //     println("${p.original_length}")                 // 60
 // ```
 pub fn whole_packet(interface_id: Int, t: PcapTimestamp, payload: [u8]) -> PcapOutPacket
-    todo("pcapfile-nv.pcapwrite.whole_packet")
+    PcapOutPacket {
+        interface_id: interface_id,
+        timestamp: t,
+        original_length: list.len(payload),
+        payload: payload }
 
 // A classic pcap file's 24-octet header.
 //
@@ -120,7 +134,15 @@ pub fn whole_packet(interface_id: Int, t: PcapTimestamp, payload: [u8]) -> PcapO
 //         Err(e) => println(e.message())
 // ```
 pub fn classic_header(h: PcapFileHeader) -> Result<[u8], PcapError>
-    todo("pcapfile-nv.pcapwrite.classic_header")
+    let ord = pcaphdr.header_order(h)
+    var out: [u8] = pcaphdr.magic_bytes(h.magic)
+    list.append(out, pcapbyte.write_u16(h.version_major, ord)!)
+    list.append(out, pcapbyte.write_u16(h.version_minor, ord)!)
+    list.append(out, pcapbyte.write_i32(h.this_zone, ord)!)
+    list.append(out, pcapbyte.write_u32(h.sig_figs, ord)!)
+    list.append(out, pcapbyte.write_u32(h.snap_length, ord)!)
+    list.append(out, pcapbyte.write_u32(pcaplink.link_code(h.link_type), ord)!)
+    Ok(out)
 
 // One classic pcap record: a 16-octet header and the octets, with no
 // padding.
@@ -147,7 +169,16 @@ pub fn classic_header(h: PcapFileHeader) -> Result<[u8], PcapError>
 // ```
 pub fn classic_record(p: PcapOutPacket, ord: PcapByteOrder,
                       r: PcapResolution) -> Result<[u8], PcapError>
-    todo("pcapfile-nv.pcapwrite.classic_record")
+    let captured = list.len(p.payload)
+    if p.original_length < captured
+        return Err(PcapUnwritable(0, "an original length of ${p.original_length} below the ${captured} octets kept"))
+    var out: [u8] = []
+    list.append(out, pcapbyte.write_u32(pcapts.classic_seconds(p.timestamp, r), ord)!)
+    list.append(out, pcapbyte.write_u32(pcapts.classic_fraction(p.timestamp, r), ord)!)
+    list.append(out, pcapbyte.write_u32(captured, ord)!)
+    list.append(out, pcapbyte.write_u32(p.original_length, ord)!)
+    list.append(out, p.payload)
+    Ok(out)
 
 // A whole classic pcap file: the header and every packet.
 //
@@ -172,7 +203,13 @@ pub fn classic_record(p: PcapOutPacket, ord: PcapByteOrder,
 //         Err(e) => println(e.message())
 // ```
 pub fn classic_file(h: PcapFileHeader, packets: [PcapOutPacket]) -> Result<[u8], PcapError>
-    todo("pcapfile-nv.pcapwrite.classic_file")
+    let ord = pcaphdr.header_order(h)
+    let r = pcaphdr.header_resolution(h)
+    var out: [u8] = classic_header(h)!
+    for p in packets
+        let record = classic_record(p, ord, r)!
+        list.append(out, record)
+    Ok(out)
 
 // One pcapng block: the type, the total length, the body, the padding
 // to a 32-bit boundary, and the total length again.
@@ -196,7 +233,15 @@ pub fn classic_file(h: PcapFileHeader, packets: [PcapOutPacket]) -> Result<[u8],
 //         Err(e) => println(e.message())
 // ```
 pub fn block(kind: PcapngBlockType, body: [u8], ord: PcapByteOrder) -> Result<[u8], PcapError>
-    todo("pcapfile-nv.pcapwrite.block")
+    let pad = pcapngopt.padding_for(list.len(body))
+    let total = 12 + list.len(body) + pad
+    var out: [u8] = []
+    list.append(out, pcapbyte.write_u32(pcapngblock.block_code(kind), ord)!)
+    list.append(out, pcapbyte.write_u32(total, ord)!)
+    list.append(out, body)
+    list.append(out, list.zeros(pad))
+    list.append(out, pcapbyte.write_u32(total, ord)!)
+    Ok(out)
 
 // An options list, ending with the `opt_endofopt` the format
 // requires.
@@ -225,7 +270,19 @@ pub fn block(kind: PcapngBlockType, body: [u8], ord: PcapByteOrder) -> Result<[u
 //         Err(e) => println(e.message())
 // ```
 pub fn options(opts: [PcapngOption], ord: PcapByteOrder) -> Result<[u8], PcapError>
-    todo("pcapfile-nv.pcapwrite.options")
+    var out: [u8] = []
+    if list.len(opts) == 0
+        return Ok(out)
+    for o in opts
+        let value = list.len(o.value)
+        list.append(out, pcapbyte.write_u16(o.code, ord)!)
+        list.append(out, pcapbyte.write_u16(value, ord)!)
+        list.append(out, o.value)
+        list.append(out, list.zeros(pcapngopt.padding_for(value)))
+    // The `opt_endofopt`: code zero and no value, which is the four
+    // zero octets a reader stops at.
+    list.append(out, list.zeros(4))
+    Ok(out)
 
 // The padding that follows a run of octets, to the next 32-bit
 // boundary: zero, one, two or three zero octets.
@@ -241,7 +298,21 @@ pub fn options(opts: [PcapngOption], ord: PcapByteOrder) -> Result<[u8], PcapErr
 //     println("${list.len(pcapwrite.padding(13))}")    // 3
 // ```
 pub fn padding(length: Int) -> [u8]
-    todo("pcapfile-nv.pcapwrite.padding")
+    list.zeros(pcapngopt.padding_for(length))
+
+// 0x1A2B3C4D, the Byte-Order Magic a section begins with, as a
+// number.  It is written in the section's own order and it is what
+// states that order, which is why the block that carries it needs no
+// order argument.
+fn byte_order_magic() -> Int
+    439041101
+
+// The section length field: the section's own number, or the -1 that
+// means the writer did not know.
+fn section_length(s: PcapngSection) -> Int
+    match s.length
+        Some(n) => n
+        None    => 0 - 1
 
 // A Section Header Block.
 //
@@ -266,7 +337,58 @@ pub fn padding(length: Int) -> [u8]
 //         Err(e) => println(e.message())
 // ```
 pub fn section_header(s: PcapngSection) -> Result<[u8], PcapError>
-    todo("pcapfile-nv.pcapwrite.section_header")
+    let ord = s.order
+    var body: [u8] = []
+    list.append(body, pcapbyte.write_u32(byte_order_magic(), ord)!)
+    list.append(body, pcapbyte.write_u16(s.version_major, ord)!)
+    list.append(body, pcapbyte.write_u16(s.version_minor, ord)!)
+    list.append(body, pcapbyte.write_i64(section_length(s), ord)!)
+    let opts = options(s.options, ord)!
+    list.append(body, opts)
+    block(PcapngSectionHeader, body, ord)
+
+// `text` as the UTF-8 octets an option carries.
+//
+// A loop over `str.byte_at_or` for the reason `pcapngopt`'s own copy
+// gives: it is the one of the two byte-width crossings every tier
+// has.  The copy is here rather than imported because that one is
+// private to its module.
+fn utf8_of(text: Str) -> [u8]
+    var out: [u8] = []
+    for i in 0..str.len(text)
+        list.push(out, str.byte_at_or(text, i, 0) as u8)
+    out
+
+// An option of a named kind, with `value`.
+fn named_option(n: PcapngOptionName, value: [u8]) -> PcapngOption
+    pcapngopt.option(pcapngopt.option_code(n), value)
+
+// A resolution as a phrase for a refusal: `10^-6 seconds`.
+fn resolution_text(r: PcapResolution) -> Str
+    match r
+        PcapDecimalResolution(e) => "10^-${e} seconds"
+        PcapBinaryResolution(e)  => "2^-${e} seconds"
+
+// The options an interface's own fields are written as, in code
+// order, with every option at the specification's default left out —
+// so an interface at microsecond resolution writes no `if_tsresol`,
+// which is what keeps a round trip through this package
+// octet-for-octet stable.
+fn interface_options(i: PcapngInterface, ord: PcapByteOrder) -> Result<[PcapngOption], PcapError>
+    var opts: [PcapngOption] = []
+    if str.len(i.name) > 0
+        list.push(opts, named_option(PcapngIfName, utf8_of(i.name)))
+    if str.len(i.description) > 0
+        list.push(opts, named_option(PcapngIfDescription, utf8_of(i.description)))
+    let resol = pcapts.tsresol_octet(i.resolution)!
+    if resol != 6
+        list.push(opts, named_option(PcapngIfTsResol, [resol as u8]))
+    if let Some(n) = i.fcs_length
+        list.push(opts, named_option(PcapngIfFcsLen, [n as u8]))
+    if i.offset_seconds != 0
+        let value = pcapbyte.write_i64(i.offset_seconds, ord)!
+        list.push(opts, named_option(PcapngIfTsOffset, value))
+    Ok(opts)
 
 // An Interface Description Block.
 //
@@ -295,7 +417,16 @@ pub fn section_header(s: PcapngSection) -> Result<[u8], PcapError>
 //         Err(e) => println(e.message())
 // ```
 pub fn interface_description(i: PcapngInterface, ord: PcapByteOrder) -> Result<[u8], PcapError>
-    todo("pcapfile-nv.pcapwrite.interface_description")
+    var body: [u8] = []
+    list.append(body, pcapbyte.write_u16(pcaplink.link_code(i.link_type), ord)!)
+    // The two-octet field the specification reserves and a writer
+    // writes as zero.
+    list.append(body, pcapbyte.write_u16(0, ord)!)
+    list.append(body, pcapbyte.write_u32(i.snap_length, ord)!)
+    let opts = interface_options(i, ord)!
+    let written = options(opts, ord)!
+    list.append(body, written)
+    block(PcapngInterfaceDescription, body, ord)
 
 // An Enhanced Packet Block.
 //
@@ -324,7 +455,26 @@ pub fn interface_description(i: PcapngInterface, ord: PcapByteOrder) -> Result<[
 // ```
 pub fn enhanced_packet(p: PcapOutPacket, opts: [PcapngOption], ord: PcapByteOrder,
                        r: PcapResolution) -> Result<[u8], PcapError>
-    todo("pcapfile-nv.pcapwrite.enhanced_packet")
+    let n = pcapts.ticks(p.timestamp)
+    // The count is written as two unsigned halves, so a count before
+    // the epoch is one no interface produced and no reader could
+    // recover: it is refused rather than written as a wrap.
+    if n < 0
+        return Err(PcapUnwritable(0, "a timestamp of ${n} ticks, which is before the epoch at ${resolution_text(r)}"))
+    let captured = list.len(p.payload)
+    if p.original_length < captured
+        return Err(PcapUnwritable(0, "an original length of ${p.original_length} below the ${captured} octets kept"))
+    var body: [u8] = []
+    list.append(body, pcapbyte.write_u32(p.interface_id, ord)!)
+    list.append(body, pcapbyte.write_u32(pcapts.high_half(p.timestamp), ord)!)
+    list.append(body, pcapbyte.write_u32(pcapts.low_half(p.timestamp), ord)!)
+    list.append(body, pcapbyte.write_u32(captured, ord)!)
+    list.append(body, pcapbyte.write_u32(p.original_length, ord)!)
+    list.append(body, p.payload)
+    list.append(body, list.zeros(pcapngopt.padding_for(captured)))
+    let written = options(opts, ord)!
+    list.append(body, written)
+    block(PcapngEnhancedPacket, body, ord)
 
 // A Simple Packet Block.
 //
@@ -352,7 +502,33 @@ pub fn enhanced_packet(p: PcapOutPacket, opts: [PcapngOption], ord: PcapByteOrde
 //         Err(e) => println(e.message())
 // ```
 pub fn simple_packet(p: PcapOutPacket, ord: PcapByteOrder) -> Result<[u8], PcapError>
-    todo("pcapfile-nv.pcapwrite.simple_packet")
+    let captured = list.len(p.payload)
+    if p.original_length != captured
+        return Err(PcapUnwritable(0,
+            "a Simple Packet Block holds a whole packet: ${p.original_length} octets on the wire and ${captured} kept"))
+    var body: [u8] = []
+    list.append(body, pcapbyte.write_u32(p.original_length, ord)!)
+    list.append(body, p.payload)
+    block(PcapngSimplePacket, body, ord)
+
+// One name record's value: the address and then every name, each
+// behind the NUL the format stores them behind.
+//
+// `PcapUnwritable` for an IPv4 record whose address is not four
+// octets and an IPv6 record whose address is not sixteen, which the
+// record's length field could not describe to a reader.
+fn record_value(rec: PcapngNameRecord) -> Result<[u8], PcapError>
+    let width = list.len(rec.address)
+    if rec.record_type == 1 and width != 4
+        return Err(PcapUnwritable(0, "an IPv4 name record carrying ${width} address octets"))
+    if rec.record_type == 2 and width != 16
+        return Err(PcapUnwritable(0, "an IPv6 name record carrying ${width} address octets"))
+    var out: [u8] = []
+    list.append(out, rec.address)
+    for name in rec.names
+        list.append(out, utf8_of(name))
+        list.push(out, 0 as u8)
+    Ok(out)
 
 // A Name Resolution Block.
 //
@@ -375,7 +551,19 @@ pub fn simple_packet(p: PcapOutPacket, ord: PcapByteOrder) -> Result<[u8], PcapE
 //         Err(e) => println(e.message())
 // ```
 pub fn name_resolution(n: PcapngNameResolution, ord: PcapByteOrder) -> Result<[u8], PcapError>
-    todo("pcapfile-nv.pcapwrite.name_resolution")
+    var body: [u8] = []
+    for rec in n.records
+        let value = record_value(rec)!
+        list.append(body, pcapbyte.write_u16(rec.record_type, ord)!)
+        list.append(body, pcapbyte.write_u16(list.len(value), ord)!)
+        list.append(body, value)
+        list.append(body, list.zeros(pcapngopt.padding_for(list.len(value))))
+    // The `nrb_record_end`: a record of type zero and length zero,
+    // which is four zero octets a reader stops at.
+    list.append(body, list.zeros(4))
+    let opts = options(n.options, ord)!
+    list.append(body, opts)
+    block(PcapngNameResolution, body, ord)
 
 // An Interface Statistics Block.
 //
@@ -395,7 +583,13 @@ pub fn name_resolution(n: PcapngNameResolution, ord: PcapByteOrder) -> Result<[u
 //         Err(e) => println(e.message())
 // ```
 pub fn interface_statistics(s: PcapngStatistics, ord: PcapByteOrder) -> Result<[u8], PcapError>
-    todo("pcapfile-nv.pcapwrite.interface_statistics")
+    var body: [u8] = []
+    list.append(body, pcapbyte.write_u32(s.interface_id, ord)!)
+    list.append(body, pcapbyte.write_u32(pcapts.high_half(s.timestamp), ord)!)
+    list.append(body, pcapbyte.write_u32(pcapts.low_half(s.timestamp), ord)!)
+    let opts = options(s.options, ord)!
+    list.append(body, opts)
+    block(PcapngInterfaceStatistics, body, ord)
 
 // A Custom Block.
 //
@@ -419,7 +613,18 @@ pub fn interface_statistics(s: PcapngStatistics, ord: PcapByteOrder) -> Result<[
 //         Err(e) => println(e.message())
 // ```
 pub fn custom_block(c: PcapngCustom, data: [u8], ord: PcapByteOrder) -> Result<[u8], PcapError>
-    todo("pcapfile-nv.pcapwrite.custom_block")
+    var body: [u8] = []
+    list.append(body, pcapbyte.write_u32(c.enterprise, ord)!)
+    list.append(body, data)
+    block(PcapngCustom(c.copiable), body, ord)
+
+// The interface with this identifier, or `None` when the section
+// never described one.
+fn interface_of_id(ifaces: [PcapngInterface], id: Int) -> ?PcapngInterface
+    for i in ifaces
+        if i.id == id
+            return Some(i)
+    None
 
 // A whole one-section pcapng file: the section header, the
 // interfaces in identifier order, and every packet as an Enhanced
@@ -450,4 +655,16 @@ pub fn custom_block(c: PcapngCustom, data: [u8], ord: PcapByteOrder) -> Result<[
 // ```
 pub fn ng_file(s: PcapngSection, ifaces: [PcapngInterface],
                packets: [PcapOutPacket]) -> Result<[u8], PcapError>
-    todo("pcapfile-nv.pcapwrite.ng_file")
+    let ord = s.order
+    var out: [u8] = section_header(s)!
+    for i in ifaces
+        let described = interface_description(i, ord)!
+        list.append(out, described)
+    for p in packets
+        match interface_of_id(ifaces, p.interface_id)
+            Some(i) =>
+                let written = enhanced_packet(p, [], ord, i.resolution)!
+                list.append(out, written)
+            None    =>
+                return Err(PcapNoSuchInterface(list.len(out), p.interface_id))
+    Ok(out)

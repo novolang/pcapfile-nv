@@ -1,0 +1,1993 @@
+// tests/pcapfile_edge_tests.nv — the two things the oracle suites
+// name but do not build, and the reaches of the reader they do not
+// walk.
+//
+// The first is the case this package exists for: a packet whose
+// octets straddle two chunks.  The answer has to be a RESUMABLE
+// STATE — a span into the second chunk with the stream offset still
+// counting — and not an error, and not a buffer this package owns.
+//
+// The second is pcapng's own trap: a section states its byte order in
+// its Byte-Order Magic, a file may hold several sections, and the
+// second one may state the other order.  A reader that fixed the
+// order at the first four octets decodes every field of the rest of
+// the file backwards, and nothing in the file says so.
+
+use std.test
+use pcapbyte
+use pcaperror
+use pcaphdr
+use pcaplink
+use pcapngblock
+use pcapngopt
+use pcapread
+use pcapwrite
+use pcapts
+
+// ── Fixtures ────────────────────────────────────────────────────────
+
+// Four octets of `v`, written the way `o` writes them, appended.
+//
+// Every value these fixtures write is a field width away from the
+// writer's refusal, so a refusal would be this file's own bug and
+// `test.fail` is what says so.
+fn put_u32(var out: [u8], v: Int, o: PcapByteOrder)
+    match pcapbyte.write_u32(v, o)
+        Ok(b)  => list.append(out, b)
+        Err(_) => test.fail("a fixture value the format cannot hold")
+
+// Two octets of `v` in `o`, appended.
+fn put_u16(var out: [u8], v: Int, o: PcapByteOrder)
+    match pcapbyte.write_u16(v, o)
+        Ok(b)  => list.append(out, b)
+        Err(_) => test.fail("a fixture value the format cannot hold")
+
+// Eight octets of `v` in `o`, appended, signed.
+fn put_i64(var out: [u8], v: Int, o: PcapByteOrder)
+    match pcapbyte.write_i64(v, o)
+        Ok(b)  => list.append(out, b)
+        Err(_) => test.fail("a fixture value the format cannot hold")
+
+// The 24 octets a classic little-endian microsecond Ethernet capture
+// begins with, which is the fixture the oracle suite also uses.
+fn classic_header() -> [u8]
+    var out: [u8] = []
+    put_u32(out, 2712847316, PcapLittleEndian)
+    put_u16(out, 2, PcapLittleEndian)
+    put_u16(out, 4, PcapLittleEndian)
+    put_u32(out, 0, PcapLittleEndian)
+    put_u32(out, 0, PcapLittleEndian)
+    put_u32(out, 262144, PcapLittleEndian)
+    put_u32(out, 1, PcapLittleEndian)
+    out
+
+// One classic record: sixteen octets of header and the octets it
+// saved.
+fn classic_record(payload: [u8]) -> [u8]
+    var out: [u8] = []
+    put_u32(out, 0, PcapLittleEndian)
+    put_u32(out, 0, PcapLittleEndian)
+    put_u32(out, list.len(payload), PcapLittleEndian)
+    put_u32(out, list.len(payload), PcapLittleEndian)
+    list.append(out, payload)
+    out
+
+// A pcapng Section Header Block of 28 octets: no options, and an
+// unknown section length, which is what a writer still writing
+// states.
+fn ng_section(o: PcapByteOrder) -> [u8]
+    var out: [u8] = []
+    put_u32(out, 168627466, o)
+    put_u32(out, 28, o)
+    put_u32(out, 439041101, o)
+    put_u16(out, 1, o)
+    put_u16(out, 0, o)
+    put_i64(out, 0 - 1, o)
+    put_u32(out, 28, o)
+    out
+
+// An Interface Description Block of 32 octets whose `if_tsresol` is
+// `tsresol`: six is microseconds and nine is nanoseconds, and the two
+// are three orders of magnitude apart, which is the point.
+fn ng_interface(o: PcapByteOrder, snap: Int, tsresol: Int) -> [u8]
+    var out: [u8] = []
+    put_u32(out, 1, o)
+    put_u32(out, 32, o)
+    put_u32(out, 1, o)
+    put_u32(out, snap, o)
+    // `if_tsresol` is one octet long and its value is padded to four.
+    // The code and the length are 16-bit fields, so they are written
+    // the way the section writes them and not as fixed octets.
+    put_u16(out, 9, o)
+    put_u16(out, 1, o)
+    list.append(out, [tsresol as u8, 0x00 as u8, 0x00 as u8, 0x00 as u8])
+    put_u32(out, 0, o)
+    put_u32(out, 32, o)
+    out
+
+// An Interface Description Block of 36 octets whose `if_tsoffset` is
+// `offset` seconds.  The option is a SIGNED 64-bit count, which is
+// what a capture made west of Greenwich needs.
+fn ng_interface_offset(o: PcapByteOrder, offset: Int) -> [u8]
+    var out: [u8] = []
+    put_u32(out, 1, o)
+    put_u32(out, 36, o)
+    put_u32(out, 1, o)
+    put_u32(out, 262144, o)
+    put_u16(out, 14, o)
+    put_u16(out, 8, o)
+    put_i64(out, offset, o)
+    put_u32(out, 0, o)
+    put_u32(out, 36, o)
+    out
+
+// An Enhanced Packet Block carrying `payload`, with the end-of-options
+// marker after its padding: the octets come first and the options
+// last, which is the shape a caller cannot see in one chunk.
+fn ng_packet(o: PcapByteOrder, interface_id: Int, payload: [u8]) -> [u8]
+    ng_packet_claiming(o, interface_id, payload, list.len(payload))
+
+// The same block with the ORIGINAL length stated separately, so that a
+// block claiming to have saved more octets than were ever on the wire
+// can be built.  Nothing else in the block needs to change for it.
+fn ng_packet_claiming(o: PcapByteOrder, interface_id: Int, payload: [u8], claimed: Int) -> [u8]
+    var out: [u8] = []
+    let n = list.len(payload)
+    put_u32(out, 6, o)
+    put_u32(out, 36 + n + pcapngopt.padding_for(n), o)
+    put_u32(out, interface_id, o)
+    put_u32(out, 0, o)
+    put_u32(out, 0, o)
+    put_u32(out, n, o)
+    put_u32(out, claimed, o)
+    list.append(out, payload)
+    var i = 0
+    while i < pcapngopt.padding_for(n)
+        let _ = list.try_push(out, 0 as u8)
+        i = i + 1
+    put_u32(out, 0, o)
+    put_u32(out, 36 + n + pcapngopt.padding_for(n), o)
+    out
+
+// A Custom Block of 24 octets: a Private Enterprise Number, and eight
+// octets of data of which two are the padding the format wrote.
+fn ng_custom(o: PcapByteOrder, enterprise: Int) -> [u8]
+    var out: [u8] = []
+    put_u32(out, 2989, o)
+    put_u32(out, 24, o)
+    put_u32(out, enterprise, o)
+    list.append(out, [0x01 as u8, 0x02 as u8, 0x03 as u8, 0x04 as u8,
+                      0x05 as u8, 0x06 as u8, 0x00 as u8, 0x00 as u8])
+    put_u32(out, 24, o)
+    out
+
+// The obsolete Packet Block, whose octets this package does not
+// decode: 32 octets with no data.
+fn ng_obsolete(o: PcapByteOrder) -> [u8]
+    var out: [u8] = []
+    put_u32(out, 2, o)
+    put_u32(out, 32, o)
+    put_u16(out, 0, o)
+    put_u16(out, 0, o)
+    put_u32(out, 0, o)
+    put_u32(out, 0, o)
+    put_u32(out, 0, o)
+    put_u32(out, 0, o)
+    put_u32(out, 32, o)
+    out
+
+// A Name Resolution Block of 28 octets: one IPv4 record naming two
+// hosts, then the type-0 record that ends the list.
+fn ng_names(o: PcapByteOrder) -> [u8]
+    var out: [u8] = []
+    put_u32(out, 4, o)
+    put_u32(out, 28, o)
+    put_u16(out, 1, o)
+    put_u16(out, 8, o)
+    list.append(out, [0x0A as u8, 0x00 as u8, 0x00 as u8, 0x01 as u8])
+    list.append(out, [0x61 as u8, 0x00 as u8, 0x62 as u8, 0x00 as u8])
+    put_u16(out, 0, o)
+    put_u16(out, 0, o)
+    put_u32(out, 28, o)
+    out
+
+// An Interface Statistics Block of 40 octets stating that `dropped`
+// packets were dropped, which is the number that decides what the
+// rest of a capture proves.
+fn ng_statistics(o: PcapByteOrder, dropped: Int) -> [u8]
+    var out: [u8] = []
+    put_u32(out, 5, o)
+    put_u32(out, 40, o)
+    put_u32(out, 0, o)
+    put_u32(out, 0, o)
+    put_u32(out, 0, o)
+    put_u16(out, 5, o)
+    put_u16(out, 8, o)
+    put_i64(out, dropped, o)
+    put_u32(out, 0, o)
+    put_u32(out, 40, o)
+    out
+
+fn a_fresh_reader() -> PcapReader
+    pcapread.reader(pcapread.default_limits())
+
+// `text`'s UTF-8 octets, for the fixtures that write a text option.
+fn utf8_of(text: Str) -> [u8]
+    var out: [u8] = []
+    for i in 0..str.len(text)
+        list.push(out, str.byte_at_or(text, i, 0) as u8)
+    out
+
+// Eight octets of `v` in `o`, as a list.  A value no fixture below
+// can make this refuse, so the `!` is a failed case and not a panic
+// a reader has to reason about.
+fn i64_octets(v: Int, o: PcapByteOrder) -> [u8]
+    pcapbyte.write_i64(v, o)!
+
+// The octets a writer answered.  A refusal here is this suite's own
+// bug — every value below is one the format holds — and the `!` is
+// what makes the case fail and print the writer's message.
+fn octets_of(r: Result<[u8], PcapError>) -> [u8]
+    var out: [u8] = []
+    match r
+        Ok(b)  => list.append(out, b)
+        Err(e) => test.fail("the writer refused a value this suite wrote it: ${e.message()}")
+    out
+
+// ── The straddle ────────────────────────────────────────────────────
+
+@test
+fn test_a_packet_that_straddles_two_chunks_resumes_as_a_span() [io]
+    // The hard case, and the reason the reader is a state machine: the
+    // first chunk ends in the middle of a packet, and the answer is a
+    // span into the SECOND chunk with the stream offsets still
+    // counting.  A reader that answered a partial packet, or held the
+    // first half, would have to be told where the file ends before it
+    // could answer at all.
+    let payload = [0xAA as u8, 0xBB as u8, 0xCC as u8, 0xDD as u8,
+                   0xEE as u8, 0xFF as u8, 0x11 as u8, 0x22 as u8]
+    let head = classic_header()
+    let record = classic_record(payload)
+    let whole = list.concat(head, record)
+    // 24 octets of header, 16 of record header, and three of the
+    // eight octets saved.
+    let chunk_a = list.slice(whole, 0, 43)
+    let chunk_b = list.slice(whole, 43, list.len(whole))
+
+    test.case("the first chunk ends three octets into the packet")
+    match pcapread.feed(a_fresh_reader(), chunk_a)
+        Err(_)  => test.fail("a prefix of a record is not malformed")
+        Ok(fed) =>
+            test.assert(list.len(fed.events) == 3)
+            test.assert(fed.consumed == 43)
+            test.assert(pcapread.offset(fed.reader) == 43)
+            test.assert(pcapread.body_open(fed.reader))
+            match pcapread.needs(fed.reader)
+                Some(n) => test.assert(n == 5)
+                None    => test.fail("the captured length has been read")
+            let last = fed.events[2]
+            match last
+                PcapBytes(span) =>
+                    // The span indexes the chunk the caller fed: the
+                    // payload begins at octet 40 of it, which is 24
+                    // octets of file header and 16 of record header.
+                    test.assert(span.chunk_at == 40)
+                    test.assert(span.length == 3)
+                    test.assert(span.stream_at == 40)
+                _               => test.fail("a packet's octets come back as a span")
+
+    test.case("and the second resumes it, as a span into itself")
+    match pcapread.feed(a_fresh_reader(), chunk_a)
+        Err(_)  => test.fail("a prefix of a record is not malformed")
+        Ok(fed) =>
+            match pcapread.feed(fed.reader, chunk_b)
+                Err(_)  => test.fail("the rest of the record is a well-formed record")
+                Ok(out) =>
+                    test.assert(list.len(out.events) == 2)
+                    test.assert(out.consumed == 5)
+                    test.assert(pcapread.offset(out.reader) == 48)
+                    test.assert(not pcapread.body_open(out.reader))
+                    let first = out.events[0]
+                    match first
+                        PcapBytes(span) =>
+                            // The span indexes THIS chunk: octet 0 of
+                            // the second chunk is 0xDD, the first octet
+                            // the first chunk did not take.
+                            test.assert(span.chunk_at == 0)
+                            test.assert(span.length == 5)
+                            test.assert(span.stream_at == 43)
+                            test.assert((chunk_b[span.chunk_at] as Int) == 0xDD)
+                        _               => test.fail("the rest of the packet is a second span")
+                    let second = out.events[1]
+                    match second
+                        PcapBodyDone(_) => test.assert(true)
+                        _               => test.fail("and then the packet is over")
+
+@test
+fn test_an_enhanced_packet_straddles_the_chunk_that_holds_its_options() [io]
+    // The pcapng twin, and the harder one: an Enhanced Packet Block
+    // writes its options AFTER its octets, so a chunk that ends inside
+    // the payload has not yet seen the padding, the options or the
+    // trailing copy of the block length — and the block length is what
+    // says all three were where they said they were.
+    let six = [0x01 as u8, 0x02 as u8, 0x03 as u8, 0x04 as u8,
+               0x05 as u8, 0x06 as u8]
+    let section = ng_section(PcapLittleEndian)
+    let iface = ng_interface(PcapLittleEndian, 262144, 6)
+    let block = ng_packet(PcapLittleEndian, 0, six)
+    let front = list.concat(section, iface)
+    let whole = list.concat(front, block)
+    // Up to four octets into a six-octet payload: two octets of
+    // payload, then two of padding, then the options and the trailing
+    // length, all still to come.
+    let chunk_a = list.slice(whole, 0, 92)
+    let chunk_b = list.slice(whole, 92, list.len(whole))
+
+    test.case("the padding and the options are still to come")
+    match pcapread.feed(a_fresh_reader(), chunk_a)
+        Err(_)  => test.fail("a prefix of a block is not malformed")
+        Ok(fed) =>
+            test.assert(list.len(fed.events) == 4)
+            test.assert(pcapread.body_open(fed.reader))
+            match pcapread.needs(fed.reader)
+                Some(n) => test.assert(n == 2)
+                None    => test.fail("the captured length has been read")
+
+    test.case("and the tail is walked in the order the block wrote it")
+    match pcapread.feed(a_fresh_reader(), chunk_a)
+        Err(_)  => test.fail("a prefix of a block is not malformed")
+        Ok(fed) =>
+            match pcapread.feed(fed.reader, chunk_b)
+                Err(_)  => test.fail("the block's two length fields agree")
+                Ok(out) =>
+                    test.assert(list.len(out.events) == 2)
+                    test.assert(not pcapread.body_open(out.reader))
+                    test.assert(pcapread.offset(out.reader) == list.len(whole))
+                    let last = out.events[1]
+                    match last
+                        PcapBodyDone(options) =>
+                            test.assert(list.len(options) == 0)
+                        _                     => test.fail("a packet block ends with its options")
+
+// ── The byte order a section states ─────────────────────────────────
+
+@test
+fn test_a_second_section_may_state_the_other_byte_order() [io]
+    // A pcapng file may hold several sections and each states its own
+    // order in its own Byte-Order Magic.  The order is therefore
+    // per-section state and not a value read once at the first four
+    // octets: a reader that fixed it decodes every field of the second
+    // section backwards, and the fields it decodes are lengths.
+    let le_iface = ng_interface(PcapLittleEndian, 262144, 6)
+    let le_head = ng_section(PcapLittleEndian)
+    let le_side = list.concat(le_head, le_iface)
+    let le_packet = ng_packet(PcapLittleEndian, 0,
+                              [0x01 as u8, 0x02 as u8, 0x03 as u8, 0x04 as u8])
+    let le_file = list.concat(le_side, le_packet)
+
+    let be_iface = ng_interface(PcapBigEndian, 65535, 9)
+    let be_head = ng_section(PcapBigEndian)
+    let be_side = list.concat(be_head, be_iface)
+    let be_packet = ng_packet(PcapBigEndian, 0, [0x01 as u8, 0x02 as u8])
+    let be_file = list.concat(be_side, be_packet)
+
+    test.case("the first section reads the way its magic says")
+    match pcapread.feed(a_fresh_reader(), le_file)
+        Err(_)  => test.fail("this is a well-formed little-endian section")
+        Ok(fed) =>
+            test.assert(list.len(fed.events) == 5)
+            match pcapread.order(fed.reader)
+                Some(o) => test.assert(pcapbyte.order_name(o) == "little-endian")
+                None    => test.fail("the section stated its byte order")
+            match pcapread.snap_length(fed.reader, 0)
+                Some(n) => test.assert(n == 262144)
+                None    => test.fail("the interface stated its snapshot length")
+            match pcapread.resolution(fed.reader, 0)
+                Some(res) => test.assert(pcapts.ticks_per_second(res) == 1000000)
+                None      => test.fail("if_tsresol 6 is microseconds")
+            test.assert(list.len(pcapread.interfaces(fed.reader)) == 1)
+
+    test.case("and the second, after it, reads the other way round")
+    match pcapread.feed(a_fresh_reader(), le_file)
+        Err(_)    => test.fail("this is a well-formed little-endian section")
+        Ok(first) =>
+            match pcapread.feed(first.reader, be_file)
+                Err(_)     => test.fail("this is a well-formed big-endian section")
+                Ok(second) =>
+                    test.assert(list.len(second.events) == 5)
+                    match pcapread.order(second.reader)
+                        Some(o) => test.assert(pcapbyte.order_name(o) == "big-endian")
+                        None    => test.fail("the second section stated its own order")
+                    match pcapread.snap_length(second.reader, 0)
+                        Some(n) => test.assert(n == 65535)
+                        None    => test.fail("the second interface stated its own snapshot length")
+                    match pcapread.resolution(second.reader, 0)
+                        Some(res) => test.assert(pcapts.ticks_per_second(res) == 1000000000)
+                        None      => test.fail("if_tsresol 9 is nanoseconds")
+                    // The interface table is per-section, so the second
+                    // section's is the only one in it.
+                    test.assert(list.len(pcapread.interfaces(second.reader)) == 1)
+                    let start = second.events[2]
+                    match start
+                        PcapPacketStart(p) =>
+                            test.assert(p.captured_length == 2)
+                            test.assert(p.interface_id == 0)
+                        _                  => test.fail("the second section's packet")
+
+@test
+fn test_an_offset_option_is_read_signed_from_the_sections_order() [io]
+    // `if_tsoffset` is a signed 64-bit count of seconds, and a
+    // capture made west of Greenwich has a negative one.  Read
+    // unsigned it turns every timestamp in the file into one from the
+    // year 584 billion.
+    test.case("a negative offset survives both the read and the fill")
+    let head = ng_section(PcapBigEndian)
+    let iface = ng_interface_offset(PcapBigEndian, 0 - 3600)
+    let file = list.concat(head, iface)
+    match pcapread.feed(a_fresh_reader(), file)
+        Err(_)  => test.fail("this is a well-formed section")
+        Ok(fed) =>
+            test.assert(pcapread.time_offset(fed.reader, 0) == 0 - 3600)
+            // And an interface that did not set it still answers zero,
+            // which is what makes the number safe to hand on.
+            test.assert(pcapread.time_offset(fed.reader, 7) == 0)
+
+// ── The rest of the reader's surface ────────────────────────────────
+
+@test
+fn test_a_block_this_package_does_not_decode_is_still_an_event() [io]
+    // A program rewriting a capture has to know what it is dropping,
+    // so a skipped block is an event and not silence — and the reader
+    // has to walk its length exactly, because the next block starts
+    // where this one says it ends.
+    test.case("an obsolete Packet Block is named and stepped over")
+    let head = ng_section(PcapLittleEndian)
+    let obsolete = ng_obsolete(PcapLittleEndian)
+    let file = list.concat(head, obsolete)
+    match pcapread.feed(a_fresh_reader(), file)
+        Err(_)  => test.fail("a block this package skips is not a fault")
+        Ok(fed) =>
+            test.assert(list.len(fed.events) == 2)
+            test.assert(pcapread.offset(fed.reader) == list.len(file))
+            test.assert(not pcapread.body_open(fed.reader))
+            let skipped = fed.events[1]
+            match skipped
+                PcapSkipped(b) =>
+                    test.assert(b.total_length == 32)
+                    test.assert(b.at == 28)
+                _              => test.fail("a block that is not decoded is an event")
+
+@test
+fn test_a_custom_block_hands_its_private_data_on_and_holds_none_of_it() [io]
+    // A Custom Block's data is any size, so it arrives the way a
+    // packet does: a start, some spans, a done.  Its data length is
+    // the block's total minus the framing, which means the padding the
+    // block wrote is part of what a caller is handed — the block does
+    // not say where its data ends.
+    test.case("a copiable Custom Block")
+    let head = ng_section(PcapLittleEndian)
+    let custom = ng_custom(PcapLittleEndian, 32473)
+    let file = list.concat(head, custom)
+    match pcapread.feed(a_fresh_reader(), file)
+        Err(_)  => test.fail("this is a well-formed Custom Block")
+        Ok(fed) =>
+            test.assert(list.len(fed.events) == 4)
+            let start = fed.events[1]
+            match start
+                PcapCustomStart(c) =>
+                    test.assert(c.enterprise == 32473)
+                    test.assert(c.copiable)
+                    test.assert(c.data_length == 8)
+                    test.assert(c.data_at == 40)
+                _                  => test.fail("a Custom Block starts with its enterprise number")
+            let octets = fed.events[2]
+            match octets
+                PcapBytes(span) =>
+                    test.assert(span.length == 8)
+                    test.assert(span.stream_at == 40)
+                _               => test.fail("its data comes back as a span")
+
+@test
+fn test_a_name_resolution_block_and_a_statistics_block_decode_whole() [io]
+    test.case("the names arrive with their NUL separators gone")
+    let head = ng_section(PcapLittleEndian)
+    let names = ng_names(PcapLittleEndian)
+    let file = list.concat(head, names)
+    match pcapread.feed(a_fresh_reader(), file)
+        Err(_)  => test.fail("this is a well-formed Name Resolution Block")
+        Ok(fed) =>
+            test.assert(list.len(fed.events) == 2)
+            let ev = fed.events[1]
+            match ev
+                PcapNames(n) =>
+                    test.assert(list.len(n.records) == 1)
+                    let record = n.records[0]
+                    test.assert(record.record_type == 1)
+                    test.assert(list.len(record.address) == 4)
+                    test.assert(list.len(record.names) == 2)
+                    test.assert(record.names[0] == "a")
+                    test.assert(record.names[1] == "b")
+                _            => test.fail("a Name Resolution Block is decoded whole")
+
+    test.case("and the drop count is the number a capture is judged by")
+    let head2 = ng_section(PcapLittleEndian)
+    let stats = ng_statistics(PcapLittleEndian, 7)
+    let file2 = list.concat(head2, stats)
+    match pcapread.feed(a_fresh_reader(), file2)
+        Err(_)  => test.fail("this is a well-formed Interface Statistics Block")
+        Ok(fed) =>
+            let ev2 = fed.events[1]
+            match ev2
+                PcapStatistics(s) =>
+                    test.assert(s.interface_id == 0)
+                    match pcapngblock.packets_dropped(s, PcapLittleEndian)
+                        Some(n) => test.assert(n == 7)
+                        None    => test.fail("isb_ifdrop was stated")
+                _                 => test.fail("an Interface Statistics Block is decoded whole")
+
+@test
+fn test_every_refusal_the_reader_can_produce_names_where_it_happened() [io]
+    let head = ng_section(PcapLittleEndian)
+
+    test.case("a packet block before any interface description")
+    let file = list.concat(head, ng_packet(PcapLittleEndian, 0, [0x01 as u8]))
+    match pcapread.feed(a_fresh_reader(), file)
+        Ok(_)  => test.fail("there is no interface to read the packet against")
+        Err(e) =>
+            test.assert(pcaperror.code(e) == "no_interface")
+            test.assert(pcaperror.at(e) == 28)
+
+    test.case("a packet block naming an interface the section never described")
+    let iface = ng_interface(PcapLittleEndian, 262144, 6)
+    let side = list.concat(head, iface)
+    let packet = ng_packet(PcapLittleEndian, 3, [0x01 as u8])
+    let file2 = list.concat(side, packet)
+    match pcapread.feed(a_fresh_reader(), file2)
+        Ok(_)  => test.fail("interface 3 is not the one interface of this section")
+        Err(e) =>
+            test.assert(pcaperror.code(e) == "no_such_interface")
+            test.assert(pcaperror.at(e) == 60)
+
+    test.case("a captured length above the length it was captured from")
+    // The block is well formed in every other way: its two length
+    // fields agree and its trailing copy is right.  Only the original
+    // length is below the captured one, which is the one thing a
+    // writer can state wrongly without the block falling apart.
+    let bad = ng_packet_claiming(PcapLittleEndian, 0, [0x01 as u8], 0)
+    let file3 = list.concat(side, bad)
+    match pcapread.feed(a_fresh_reader(), file3)
+        Err(e) =>
+            test.assert(pcaperror.code(e) == "captured_exceeds_original")
+            test.assert(pcaperror.at(e) == 60)
+        Ok(_)  => test.fail("more octets were saved than were ever on the wire")
+
+    test.case("a block whose length is not walkable")
+    let ragged = [0x0A as u8, 0x0D as u8, 0x0D as u8, 0x0A as u8,
+                  0x23 as u8, 0x00 as u8, 0x00 as u8, 0x00 as u8,
+                  0x4D as u8, 0x3C as u8, 0x2B as u8, 0x1A as u8]
+    match pcapread.feed(a_fresh_reader(), ragged)
+        Err(e) => test.assert(pcaperror.code(e) == "bad_block_length")
+        Ok(_)  => test.fail("35 is not a multiple of four")
+
+    test.case("a block whose second length copy disagrees with its first")
+    // The interface description is well formed except for the last
+    // four octets, which still say the block is the same length after
+    // it has grown four larger.  A reader that trusted the leading
+    // copy alone would read the next block four octets in.
+    let iface2 = ng_interface(PcapLittleEndian, 262144, 6)
+    let whole = list.concat(head, iface2)
+    var broken: [u8] = []
+    list.append(broken, list.slice(whole, 0, list.len(whole) - 4))
+    put_u32(broken, 36, PcapLittleEndian)
+    match pcapread.feed(a_fresh_reader(), broken)
+        Err(e) =>
+            test.assert(pcaperror.code(e) == "length_mismatch")
+            test.assert(pcaperror.at(e) == 28)
+        Ok(_)  => test.fail("the two copies of a block length say the same thing")
+
+    test.case("a section whose version this package does not read")
+    // A well-formed Section Header Block in every other way, stating
+    // major version 2.  A block layout that may have moved is refused
+    // rather than read with this package's idea of where its fields
+    // are, and the version is the only field that can say so.
+    var future: [u8] = []
+    put_u32(future, 168627466, PcapLittleEndian)
+    put_u32(future, 28, PcapLittleEndian)
+    put_u32(future, 439041101, PcapLittleEndian)
+    put_u16(future, 2, PcapLittleEndian)
+    put_u16(future, 0, PcapLittleEndian)
+    put_i64(future, 0 - 1, PcapLittleEndian)
+    put_u32(future, 28, PcapLittleEndian)
+    match pcapread.feed(a_fresh_reader(), future)
+        Ok(_)  => test.fail("this section's version is not this package's")
+        Err(e) => test.assert(pcaperror.code(e) == "bad_version")
+
+    test.case("a section whose Byte-Order Magic is neither way round")
+    let no_magic = [0x0A as u8, 0x0D as u8, 0x0D as u8, 0x0A as u8,
+                    0x1C as u8, 0x00 as u8, 0x00 as u8, 0x00 as u8,
+                    0x00 as u8, 0x00 as u8, 0x00 as u8, 0x00 as u8]
+    match pcapread.feed(a_fresh_reader(), no_magic)
+        Err(e) => test.assert(pcaperror.code(e) == "bad_byte_order_magic")
+        Ok(_)  => test.fail("zero is not 0x1A2B3C4D either way round")
+
+    test.case("and a stream that ended part-way through a packet")
+    // Not a refusal at feed time: the file may still be being written.
+    // `finish` is what turns it into the one refusal that means the
+    // file was cut short.
+    let packet = ng_packet(PcapLittleEndian, 0,
+                           [0x01 as u8, 0x02 as u8, 0x03 as u8, 0x04 as u8])
+    let side2 = list.concat(head, ng_interface(PcapLittleEndian, 262144, 6))
+    let whole = list.concat(side2, packet)
+    let half = list.slice(whole, 0, list.len(whole) - 6)
+    match pcapread.feed(a_fresh_reader(), half)
+        Err(_)  => test.fail("a prefix of a block is not malformed")
+        Ok(fed) =>
+            match pcapread.finish(fed.reader)
+                Ok(_)  => test.fail("the stream ended inside a block")
+                Err(e) =>
+                    test.assert(pcaperror.is_truncation(e))
+                    test.assert(pcaperror.at(e) > 0)
+
+@test
+fn test_the_callers_limits_are_what_stop_a_file_from_growing_the_reader() [io]
+    // A capture file is a file from somewhere else, and a length field
+    // in one is not a promise.  Each limit has its own reason a caller
+    // can branch on.
+    let small = pcapread.reader(pcapread.embedded_limits())
+
+    test.case("a block larger than the caller allows")
+    // The limit is checked before the body is read, so the twelve
+    // octets of framing are enough to refuse it.
+    let huge = [0x0A as u8, 0x0D as u8, 0x0D as u8, 0x0A as u8,
+                0xA0 as u8, 0x86 as u8, 0x01 as u8, 0x00 as u8,
+                0x4D as u8, 0x3C as u8, 0x2B as u8, 0x1A as u8]
+    match pcapread.feed(small, huge)
+        Err(e) => test.assert(pcaperror.code(e) == "block_too_large")
+        Ok(_)  => test.fail("100000 octets is above an embedded block limit")
+
+    test.case("more options than the caller allows")
+    let head = ng_section(PcapLittleEndian)
+    // Sixteen octets of block and interface description, thirty-five
+    // options of four octets, the end-of-options marker and the
+    // trailing copy of the total.
+    var iface: [u8] = []
+    put_u32(iface, 1, PcapLittleEndian)
+    put_u32(iface, 164, PcapLittleEndian)
+    put_u32(iface, 1, PcapLittleEndian)
+    put_u32(iface, 262144, PcapLittleEndian)
+    var i = 0
+    while i < 35
+        // Code 9999 with a length of zero: an option an interface may
+        // legally carry and this package has never heard of.
+        list.append(iface, [0x0F as u8, 0x27 as u8, 0x00 as u8, 0x00 as u8])
+        i = i + 1
+    put_u32(iface, 0, PcapLittleEndian)
+    put_u32(iface, 164, PcapLittleEndian)
+    let file = list.concat(head, iface)
+    match pcapread.feed(pcapread.reader(pcapread.embedded_limits()), file)
+        Err(e) => test.assert(pcaperror.code(e) == "too_many_options")
+        Ok(_)  => test.fail("an embedded reader allows thirty-two options")
+
+    test.case("and a captured length above the caller's limit")
+    let head2 = ng_section(PcapLittleEndian)
+    let side = list.concat(head2, ng_interface(PcapLittleEndian, 262144, 6))
+    let packet = ng_packet(PcapLittleEndian, 0, list.zeros(4096))
+    let file2 = list.concat(side, packet)
+    match pcapread.feed(pcapread.reader(pcapread.embedded_limits()), file2)
+        Err(e) => test.assert(pcaperror.code(e) == "captured_too_large")
+        Ok(_)  => test.fail("4096 octets is above an embedded captured length")
+
+// ── The way back: what a writer here wrote, a reader here reads ─────
+//
+// The writer has its own oracle and so does the reader; what neither
+// pins is that the two agree.  Every test below writes a capture with
+// `pcapwrite` and reads it with `pcapread`, which is the round trip a
+// program filtering or converting a capture makes.
+
+@test
+fn test_a_classic_file_written_here_reads_back_as_the_capture_it_was() [io]
+    let h = pcaphdr.file_header(PcapMagicMicrosecondSwapped, 262144, PcapLinkEthernet)
+    let first = pcapwrite.whole_packet(0, pcapts.timestamp(1700000000500000), list.zeros(60))
+    let second = pcapwrite.out_packet(0, pcapts.timestamp(1700000001000000), 1514, list.zeros(96))
+    let capture = octets_of(pcapwrite.classic_file(h, [first, second]))
+    // Twenty-four octets of header, then a record of sixteen and sixty,
+    // then one of sixteen and ninety-six.
+    test.assert(list.len(capture) == 24 + 76 + 112)
+
+    match pcaphdr.parse_file_header(list.slice(capture, 0, 24))
+        Err(e) => test.fail("the header this suite wrote: ${e.message()}")
+        Ok(h2) =>
+            test.assert(h2.magic == PcapMagicMicrosecondSwapped)
+            test.assert(h2.snap_length == 262144)
+            test.assert(pcaplink.link_name(h2.link_type) == "LINKTYPE_ETHERNET")
+
+    match pcapread.feed(a_fresh_reader(), capture)
+        Err(e)  => test.fail("the file this suite wrote: ${e.message()}")
+        Ok(fed) =>
+            // The header, then a start, a span and an end per packet.
+            test.assert(list.len(fed.events) == 7)
+            match fed.events[1]
+                PcapPacketStart(p) =>
+                    test.assert(p.captured_length == 60)
+                    test.assert(p.original_length == 60)
+                    test.assert(pcapts.ticks(p.timestamp) == 1700000000500000)
+                _                  => test.fail("the first packet's header")
+            match fed.events[2]
+                PcapBytes(span) => test.assert(span.length == 60)
+                _               => test.fail("the first packet's octets")
+            match fed.events[4]
+                PcapPacketStart(p) =>
+                    test.assert(p.captured_length == 96)
+                    // The wire length is the caller's and survives the
+                    // file, which is what makes a truncated capture
+                    // recognisable after a round trip.
+                    test.assert(p.original_length == 1514)
+                _                  => test.fail("the second packet's header")
+            match fed.events[5]
+                PcapBytes(span) =>
+                    test.assert(span.length == 96)
+                    test.assert(span.stream_at == 24 + 76 + 16)
+                _               => test.fail("the second packet's octets")
+
+@test
+fn test_a_pcapng_file_written_here_carries_the_interfaces_fields_back() [io]
+    let s = pcapngblock.section(PcapLittleEndian, 1, 0, None, [], 0)
+    // The interface is built by the constructor, which reads the name,
+    // the description, the resolution and the FCS length out of the
+    // options it is given.  It does NOT read the offset: it takes no
+    // byte order, so `offset_seconds` is left at zero — the case below
+    // reads an interface out of bytes instead.
+    let described = [pcapngopt.option(2, utf8_of("edge0")),
+                     pcapngopt.option(9, [9 as u8]),
+                     pcapngopt.option(13, [4 as u8])]
+    let iface = pcapngblock.interface(0, PcapLinkEthernet, 262144, described)
+    test.assert(pcapts.ticks_per_second(iface.resolution) == 1000000000)
+    test.assert(iface.name == "edge0")
+    test.assert(iface.offset_seconds == 0)
+
+    // Sixty-two octets of payload are two short of a 32-bit boundary,
+    // so the padding is written and must not be counted as captured.
+    let packet = pcapwrite.whole_packet(0, pcapts.timestamp(1700000000500000000),
+                                        list.zeros(62))
+    let capture = octets_of(pcapwrite.ng_file(s, [iface], [packet]))
+
+    match pcapread.feed(a_fresh_reader(), capture)
+        Err(e)  => test.fail("the file this suite wrote: ${e.message()}")
+        Ok(fed) =>
+            match fed.events[1]
+                PcapInterface(i) =>
+                    test.assert(i.id == 0)
+                    test.assert(i.name == "edge0")
+                    test.assert(i.resolution == PcapDecimalResolution(9))
+                    test.assert(i.offset_seconds == 0)
+                    match i.fcs_length
+                        Some(n) => test.assert(n == 4)
+                        None    => test.fail("if_fcslen was written")
+                _                => test.fail("the interface description")
+            match fed.events[2]
+                PcapPacketStart(p) =>
+                    test.assert(p.captured_length == 62)
+                    test.assert(p.original_length == 62)
+                    test.assert(pcapts.ticks(p.timestamp) == 1700000000500000000)
+                _                  => test.fail("the packet's header")
+            match fed.events[3]
+                PcapBytes(span) => test.assert(span.length == 62)
+                _               => test.fail("the packet's octets")
+
+    test.case("an offset read out of bytes survives the way back")
+    // A capture made west of Greenwich carries a NEGATIVE offset, and
+    // the round trip has to keep its sign.
+    let fixture = ng_interface_offset(PcapLittleEndian, 0 - 3600)
+    let body = list.slice(fixture, 8, 32)
+    let parsed = pcapngblock.parse_interface(body, PcapLittleEndian, 0, 64, 8)
+    let Ok(offset_iface) = parsed else return test.fail("the interface this suite wrote")
+    test.assert(offset_iface.offset_seconds == 0 - 3600)
+    let second = octets_of(pcapwrite.ng_file(s, [offset_iface], []))
+    match pcapread.feed(a_fresh_reader(), second)
+        Err(e)   => test.fail("the file this suite wrote: ${e.message()}")
+        Ok(fed2) =>
+            match fed2.events[1]
+                PcapInterface(i) => test.assert(i.offset_seconds == 0 - 3600)
+                _                => test.fail("the interface description")
+
+@test
+fn test_a_section_says_its_order_the_same_four_octets_either_way() [io]
+    let little = octets_of(pcapwrite.section_header(
+                     pcapngblock.section(PcapLittleEndian, 1, 0, None, [], 0)))
+    let big = octets_of(pcapwrite.section_header(
+                    pcapngblock.section(PcapBigEndian, 1, 0, None, [], 0)))
+    test.assert(list.len(little) == 28)
+    test.assert(list.len(big) == 28)
+    // The block type is a palindrome — that is what makes the block
+    // recognisable before its order is known — and the Byte-Order
+    // Magic is the same value written the other way round.
+    test.assert(little[0] == big[0])
+    test.assert(little[8] != big[8])
+
+    match pcapngblock.parse_section(list.slice(little, 8, 24), 8)
+        Err(e) => test.fail("the section this suite wrote: ${e.message()}")
+        Ok(s)  => test.assert(s.order == PcapLittleEndian)
+    match pcapngblock.parse_section(list.slice(big, 8, 24), 8)
+        Err(e) => test.fail("the section this suite wrote: ${e.message()}")
+        Ok(s)  => test.assert(s.order == PcapBigEndian)
+
+@test
+fn test_the_blocks_written_here_decode_back_as_the_records_they_carried() [io]
+    test.case("a name resolution block")
+    let n = pcapngblock.name_resolution(
+                [pcapngblock.name_record(1, [10 as u8, 0 as u8, 0 as u8, 1 as u8],
+                                         ["gw", "router"])],
+                                         [])
+    let head = ng_section(PcapLittleEndian)
+    let written = octets_of(pcapwrite.name_resolution(n, PcapLittleEndian))
+    match pcapread.feed(a_fresh_reader(), list.concat(head, written))
+        Err(e)  => test.fail("the block this suite wrote: ${e.message()}")
+        Ok(fed) =>
+            match fed.events[1]
+                PcapNames(names) =>
+                    test.assert(list.len(names.records) == 1)
+                    test.assert(names.records[0].record_type == 1)
+                    test.assert(list.len(names.records[0].address) == 4)
+                    test.assert(names.records[0].names[0] == "gw")
+                    test.assert(names.records[0].names[1] == "router")
+                _                => test.fail("a name resolution block")
+
+    test.case("an interface statistics block")
+    let s = pcapngblock.statistics(0, pcapts.timestamp(0),
+                                   [pcapngopt.option(5, i64_octets(7, PcapLittleEndian))])
+    let written2 = octets_of(pcapwrite.interface_statistics(s, PcapLittleEndian))
+    match pcapread.feed(a_fresh_reader(), list.concat(head, written2))
+        Err(e)   => test.fail("the block this suite wrote: ${e.message()}")
+        Ok(fed2) =>
+            match fed2.events[1]
+                PcapStatistics(stats) =>
+                    match pcapngblock.packets_dropped(stats, PcapLittleEndian)
+                        Some(dropped) => test.assert(dropped == 7)
+                        None          => test.fail("isb_ifdrop was written")
+                _                     => test.fail("an interface statistics block")
+
+    test.case("a custom block")
+    let data = [0xDE as u8, 0xAD as u8, 0xBE as u8, 0xEF as u8]
+    let written3 = octets_of(pcapwrite.custom_block(
+                       pcapngblock.custom(32473, true, 0, 0), data, PcapLittleEndian))
+    match pcapread.feed(a_fresh_reader(), list.concat(head, written3))
+        Err(e)   => test.fail("the block this suite wrote: ${e.message()}")
+        Ok(fed3) =>
+            match fed3.events[1]
+                PcapCustomStart(c) =>
+                    test.assert(c.enterprise == 32473)
+                    test.assert(c.copiable)
+                _                  => test.fail("a custom block")
+            match fed3.events[2]
+                PcapBytes(span) => test.assert(span.length == 4)
+                _               => test.fail("its private data")
+
+@test
+fn test_the_writer_refuses_a_value_the_format_cannot_hold_and_names_the_caller() [io]
+    test.case("an option value longer than the 16-bit length field")
+    match pcapwrite.options([pcapngopt.option(9999, list.zeros(65536))], PcapLittleEndian)
+        Ok(_)  => test.fail("an option's length is sixteen bits")
+        Err(e) => test.assert(pcaperror.is_caller_fault(e))
+
+    test.case("a snapshot length above 32 bits")
+    let wide = pcapngblock.interface(0, PcapLinkEthernet, 4294967296, [])
+    match pcapwrite.interface_description(wide, PcapLittleEndian)
+        Ok(_)  => test.fail("a snapshot length is thirty-two bits")
+        Err(e) => test.assert(pcaperror.is_caller_fault(e))
+
+    test.case("a name record whose address is not the width its type says")
+    let bad = pcapngblock.name_resolution(
+                  [pcapngblock.name_record(1, list.zeros(6), ["gw"])], [])
+    match pcapwrite.name_resolution(bad, PcapLittleEndian)
+        Ok(_)  => test.fail("an IPv4 address is four octets")
+        Err(e) => test.assert(pcaperror.is_caller_fault(e))
+
+    test.case("a timestamp before the epoch")
+    let went_back = pcapwrite.whole_packet(0, pcapts.timestamp(0 - 1), list.zeros(4))
+    match pcapwrite.enhanced_packet(went_back, [], PcapLittleEndian, pcapts.micros())
+        Ok(_)  => test.fail("the halves of a 64-bit count are unsigned")
+        Err(e) => test.assert(pcaperror.is_caller_fault(e))
+
+    test.case("an interface at a resolution no octet can state")
+    // The constructor cannot build this one: it takes no byte order
+    // and falls back to microseconds for an octet it cannot read.  A
+    // caller with an exponent of its own states it here, and the
+    // writer is the last place that can still refuse it.
+    let strange = PcapngInterface {
+        id: 0,
+        link_type: PcapLinkEthernet,
+        snap_length: 262144,
+        resolution: PcapDecimalResolution(200),
+        name: "",
+        description: "",
+        offset_seconds: 0,
+        fcs_length: None,
+        options: [] }
+    match pcapwrite.interface_description(strange, PcapLittleEndian)
+        Ok(_)  => test.fail("a resolution octet is seven bits and a sign")
+        Err(e) => test.assert(pcaperror.is_caller_fault(e))
+
+// ── The reaches the publish gate measures ───────────────────────────
+//
+// A published release has every line under `src/` covered by a suite
+// or excused by a marker, and the seven suites above are written for
+// the DESIGN, not for that.  What follows is the rest of each code
+// table — the reason the tables exist is that a caller looks things
+// up in them — and the small guards a whole-file fixture never
+// reaches, because the file it would have to contain is the broken
+// one.
+
+// The twenty-four octets of a classic file header at `m`, stating the
+// version this package reads.
+fn header_of(m: PcapMagic) -> [u8]
+    header_stating(m, 2)
+
+// The same header with a version of the caller's choosing, so that a
+// file from a tool that does not exist yet can be built.
+fn header_stating(m: PcapMagic, major: Int) -> [u8]
+    let o = pcaphdr.magic_order(m)
+    var out: [u8] = []
+    list.append(out, pcaphdr.magic_bytes(m))
+    put_u16(out, major, o)
+    put_u16(out, 4, o)
+    put_u32(out, 0, o)
+    put_u32(out, 0, o)
+    put_u32(out, 262144, o)
+    put_u32(out, 1, o)
+    out
+
+// `finish` on a stream that ended inside something: the one refusal
+// that means the rest of the file was fine, measured from the offset
+// the reader had consumed.
+fn finish_truncated(r: PcapReader)
+    match pcapread.finish(r)
+        Ok(_)  => test.fail("the stream ended inside something")
+        Err(e) =>
+            test.assert(pcaperror.is_truncation(e))
+            test.assert(pcaperror.at(e) == pcapread.offset(r))
+
+// `finish` on a reader that stopped between units: a whole capture,
+// however short, and the one event that says so.
+fn finish_whole(r: PcapReader)
+    match pcapread.finish(r)
+        Ok(fed) => test.assert(list.len(fed.events) == 1)
+        Err(e)  => test.fail("a stream that ended between blocks is whole: ${e.message()}")
+
+@test
+fn test_every_refusal_gives_a_message_a_code_and_the_offset_it_happened_at() [io]
+    // Sixteen reasons a file, a block or a record was refused, and
+    // every one of them is asked the three things a caller branches
+    // on.  The offset is the one field they all carry, because a fault
+    // in a capture file is almost always local.
+    let reasons: [PcapError] = [
+        PcapBadMagic(0, 305419896),
+        PcapTruncated(2048, 16, 3),
+        PcapLengthMismatch(1024, 64, 68),
+        PcapBadBlockLength(4096, 7),
+        PcapBadByteOrderMagic(40, 0),
+        PcapBadVersion(0, 3, 0),
+        PcapCapturedExceedsOriginal(60, 64, 100),
+        PcapCapturedTooLarge(60, 99999, 2048),
+        PcapBlockTooLarge(28, 100000, 65536),
+        PcapTooManyOptions(28, 32),
+        PcapBadOption(120, 2, 65535),
+        PcapBadResolution(96, 200),
+        PcapNoSuchInterface(96, 3),
+        PcapNoInterface(28),
+        PcapBadNameRecord(200, 1, 6),
+        PcapUnwritable(0, "snapshot length")]
+    test.assert(list.len(reasons) == 16)
+    for e in reasons
+        test.assert(str.len(e.message()) > 0)
+        test.assert(str.len(pcaperror.code(e)) > 0)
+        test.assert(pcaperror.at(e) >= 0)
+
+    test.case("and each reason's offset is the one it was built with")
+    test.assert(pcaperror.at(PcapBadBlockLength(4096, 7)) == 4096)
+    test.assert(pcaperror.at(PcapBadByteOrderMagic(40, 0)) == 40)
+    test.assert(pcaperror.at(PcapBadVersion(4096, 3, 0)) == 4096)
+    test.assert(pcaperror.at(PcapCapturedExceedsOriginal(60, 64, 100)) == 60)
+    test.assert(pcaperror.at(PcapCapturedTooLarge(60, 99999, 2048)) == 60)
+    test.assert(pcaperror.at(PcapBlockTooLarge(28, 100000, 65536)) == 28)
+    test.assert(pcaperror.at(PcapTooManyOptions(28, 32)) == 28)
+    test.assert(pcaperror.at(PcapBadOption(120, 2, 65535)) == 120)
+    test.assert(pcaperror.at(PcapBadResolution(96, 200)) == 96)
+    test.assert(pcaperror.at(PcapNoSuchInterface(96, 3)) == 96)
+    test.assert(pcaperror.at(PcapNoInterface(28)) == 28)
+    test.assert(pcaperror.at(PcapBadNameRecord(200, 1, 6)) == 200)
+    test.assert(pcaperror.at(PcapUnwritable(0, "snapshot length")) == 0)
+
+@test
+fn test_the_option_code_tables_name_every_code_in_every_block() [io]
+    // An option's code means something different in each kind of
+    // block, and the pair is what gives it its meaning.  Each row is
+    // the block the name belongs to, the name, the 16-bit code it is
+    // written as and the specification's label for it.
+    let blocks: [PcapngBlockType] = [
+        PcapngSectionHeader, PcapngSectionHeader, PcapngSectionHeader,
+        PcapngSectionHeader, PcapngSectionHeader,
+        PcapngInterfaceDescription, PcapngInterfaceDescription, PcapngInterfaceDescription,
+        PcapngInterfaceDescription, PcapngInterfaceDescription, PcapngInterfaceDescription,
+        PcapngInterfaceDescription, PcapngInterfaceDescription, PcapngInterfaceDescription,
+        PcapngEnhancedPacket, PcapngEnhancedPacket, PcapngEnhancedPacket, PcapngEnhancedPacket,
+        PcapngInterfaceStatistics, PcapngInterfaceStatistics, PcapngInterfaceStatistics,
+        PcapngInterfaceStatistics, PcapngInterfaceStatistics, PcapngInterfaceStatistics,
+        PcapngInterfaceStatistics,
+        PcapngBlockOther(0)]
+    let names: [PcapngOptionName] = [
+        PcapngOptEndOfOpt, PcapngOptComment,
+        PcapngShbHardware, PcapngShbOs, PcapngShbUserAppl,
+        PcapngIfName, PcapngIfDescription, PcapngIfSpeed, PcapngIfTsResol, PcapngIfFilter,
+        PcapngIfOs, PcapngIfFcsLen, PcapngIfTsOffset, PcapngIfHardware,
+        PcapngEpbFlags, PcapngEpbHash, PcapngEpbDropCount, PcapngEpbPacketId,
+        PcapngIsbStartTime, PcapngIsbEndTime, PcapngIsbIfRecv, PcapngIsbIfDrop,
+        PcapngIsbFilterAccept, PcapngIsbOsDrop, PcapngIsbUsrDeliv,
+        PcapngOptOther(9999)]
+    let codes = [0, 1, 2, 3, 4,
+                 2, 3, 8, 9, 11, 12, 13, 14, 15,
+                 2, 3, 4, 5,
+                 2, 3, 4, 5, 6, 7, 8,
+                 9999]
+    let labels: [Str] = ["opt_endofopt", "opt_comment",
+                         "shb_hardware", "shb_os", "shb_userappl",
+                         "if_name", "if_description", "if_speed", "if_tsresol", "if_filter",
+                         "if_os", "if_fcslen", "if_tsoffset", "if_hardware",
+                         "epb_flags", "epb_hash", "epb_dropcount", "epb_packetid",
+                         "isb_starttime", "isb_endtime", "isb_ifrecv", "isb_ifdrop",
+                         "isb_filteraccept", "isb_osdrop", "isb_usrdeliv",
+                         "opt_9999"]
+    test.assert(list.len(names) == 26)
+    test.assert(list.len(blocks) == list.len(names))
+    test.assert(list.len(codes) == list.len(names))
+    test.assert(list.len(labels) == list.len(names))
+    for i in 0..list.len(names)
+        test.assert(pcapngopt.option_code(names[i]) == codes[i])
+        test.assert(pcapngopt.option_label(names[i]) == labels[i])
+        test.assert(pcapngopt.option_code(pcapngopt.option_name(blocks[i], codes[i]))
+                    == codes[i])
+        test.assert(pcapngopt.option_label(pcapngopt.option_name(blocks[i], codes[i]))
+                    == labels[i])
+
+    test.case("a block with no table of its own knows the two codes every block means")
+    test.assert(pcapngopt.option_label(pcapngopt.option_name(PcapngSimplePacket, 0))
+                == "opt_endofopt")
+    test.assert(pcapngopt.option_label(pcapngopt.option_name(PcapngNameResolution, 1))
+                == "opt_comment")
+    test.case("and a code no block has a word for keeps its number")
+    test.assert(pcapngopt.option_label(pcapngopt.option_name(PcapngBlockOther(5), 16))
+                == "opt_16")
+    test.assert(pcapngopt.option_label(pcapngopt.option_name(PcapngEnhancedPacket, 2))
+                == "epb_flags")
+    test.case("every block's table knows the two codes every option list shares")
+    // Zero ends an option list and one is the comment, in every block
+    // that has a table and in the two that have none of their own; a
+    // code no list defines is carried as its own number.
+    let every: [PcapngBlockType] = [PcapngSectionHeader, PcapngInterfaceDescription,
+                                    PcapngEnhancedPacket, PcapngInterfaceStatistics,
+                                    PcapngNameResolution, PcapngSimplePacket,
+                                    PcapngBlockOther(9)]
+    for k in every
+        test.assert(pcapngopt.option_label(pcapngopt.option_name(k, 0)) == "opt_endofopt")
+        test.assert(pcapngopt.option_label(pcapngopt.option_name(k, 1)) == "opt_comment")
+        test.assert(pcapngopt.option_label(pcapngopt.option_name(k, 16)) == "opt_16")
+
+@test
+fn test_the_magic_tables_answer_all_four_numbers_and_the_header_they_lead() [io]
+    let magics: [PcapMagic] = [PcapMagicMicrosecond, PcapMagicMicrosecondSwapped,
+                               PcapMagicNanosecond, PcapMagicNanosecondSwapped]
+    let words = [2712847316, 3569595041, 2712812621, 1295823521]
+    let orders: [PcapByteOrder] = [PcapBigEndian, PcapLittleEndian,
+                                   PcapBigEndian, PcapLittleEndian]
+    let resolutions: [PcapResolution] = [PcapDecimalResolution(6), PcapDecimalResolution(6),
+                                         PcapDecimalResolution(9), PcapDecimalResolution(9)]
+    test.case("each number, its byte order and its resolution")
+    for i in 0..4
+        test.assert(pcaphdr.magic_word(magics[i]) == words[i])
+        test.assert(pcaphdr.magic_order(magics[i]) == orders[i])
+        test.assert(pcaphdr.magic_resolution(magics[i]) == resolutions[i])
+        test.assert(list.len(pcaphdr.magic_bytes(magics[i])) == 4)
+        match pcaphdr.magic_of(pcaphdr.magic_bytes(magics[i]))
+            Ok(m)  => test.assert(m == magics[i])
+            Err(e) => test.fail("the four octets of a magic are that magic: ${e.message()}")
+        match pcaphdr.parse_file_header(header_of(magics[i]))
+            Ok(h)  => test.assert(h.magic == magics[i])
+            Err(e) => test.fail("the header this suite built: ${e.message()}")
+
+    test.case("and a byte order and a resolution become the magic that states them")
+    match pcaphdr.magic_for(PcapBigEndian, PcapDecimalResolution(9))
+        Ok(m)  => test.assert(m == PcapMagicNanosecond)
+        Err(e) => test.fail("a big-endian nanosecond capture has a magic: ${e.message()}")
+    match pcaphdr.magic_for(PcapLittleEndian, PcapDecimalResolution(9))
+        Ok(m)  => test.assert(m == PcapMagicNanosecondSwapped)
+        Err(e) => test.fail("a little-endian nanosecond capture has a magic: ${e.message()}")
+    match pcaphdr.magic_for(PcapBigEndian, PcapDecimalResolution(6))
+        Ok(m)  => test.assert(m == PcapMagicMicrosecond)
+        Err(e) => test.fail("a big-endian microsecond capture has a magic: ${e.message()}")
+    match pcaphdr.magic_for(PcapLittleEndian, PcapDecimalResolution(6))
+        Ok(m)  => test.assert(m == PcapMagicMicrosecondSwapped)
+        Err(e) => test.fail("a little-endian microsecond capture has a magic: ${e.message()}")
+
+    test.case("a header too short to be one")
+    match pcaphdr.parse_file_header(list.zeros(23))
+        Ok(_)  => test.fail("a classic header is twenty-four octets")
+        Err(e) => test.assert(pcaperror.code(e) == "truncated")
+    test.case("and one stating a version this package does not read")
+    match pcaphdr.parse_file_header(header_stating(PcapMagicMicrosecondSwapped, 3))
+        Ok(_)  => test.fail("a header version of three is not this package's")
+        Err(e) => test.assert(pcaperror.code(e) == "bad_version")
+
+@test
+fn test_every_link_type_this_package_names_keeps_its_number_and_its_name() [io]
+    let links: [PcapLinkType] = [PcapLinkNull, PcapLinkEthernet, PcapLinkRaw,
+                                 PcapLinkIeee80211, PcapLinkLinuxSll, PcapLinkLinuxSll2]
+    let codes = [0, 1, 101, 105, 113, 276]
+    let names = ["LINKTYPE_NULL", "LINKTYPE_ETHERNET", "LINKTYPE_RAW",
+                 "LINKTYPE_IEEE802_11", "LINKTYPE_LINUX_SLL", "LINKTYPE_LINUX_SLL2"]
+    test.case("each link type, its number and its registry name")
+    for i in 0..list.len(links)
+        test.assert(pcaplink.link_code(links[i]) == codes[i])
+        test.assert(pcaplink.link_name(links[i]) == names[i])
+        test.assert(pcaplink.link_type(codes[i]) == links[i])
+    test.case("and a link type this package does not name carries its number")
+    match pcaplink.link_type(147)
+        PcapLinkOther(code) =>
+            test.assert(code == 147)
+            test.assert(pcaplink.link_code(PcapLinkOther(code)) == 147)
+            test.assert(pcaplink.link_name(PcapLinkOther(code)) == "LINKTYPE_147")
+        _                   => test.fail("147 is not a link type this package names")
+    test.case("a link type's own header has a length, or it has not")
+    match pcaplink.fixed_header_length(PcapLinkNull)
+        Some(n) => test.assert(n == 4)
+        None    => test.fail("a NULL frame's address family is four octets")
+    match pcaplink.fixed_header_length(PcapLinkLinuxSll2)
+        Some(n) => test.assert(n == 20)
+        None    => test.fail("an SLL2 header is twenty octets")
+    match pcaplink.fixed_header_length(PcapLinkIeee80211)
+        Some(_) => test.fail("an 802.11 header's length is not fixed")
+        None    => test.assert(true)
+
+@test
+fn test_every_block_kind_keeps_its_number_its_code_and_its_name() [io]
+    let kinds: [PcapngBlockType] = [PcapngSectionHeader, PcapngInterfaceDescription,
+                                    PcapngObsoletePacket, PcapngSimplePacket,
+                                    PcapngNameResolution, PcapngInterfaceStatistics,
+                                    PcapngEnhancedPacket, PcapngCustom(true),
+                                    PcapngCustom(false), PcapngBlockOther(9999)]
+    let codes = [168627466, 1, 2, 3, 4, 5, 6, 2989, 1073744813, 9999]
+    let names = ["SHB", "IDB", "PB", "SPB", "NRB", "ISB", "EPB", "CB", "CB", "unknown"]
+    for i in 0..list.len(kinds)
+        test.assert(pcapngblock.block_code(kinds[i]) == codes[i])
+        test.assert(pcapngblock.block_name(kinds[i]) == names[i])
+        test.assert(pcapngblock.block_type(codes[i]) == kinds[i])
+    test.case("and a type nobody has assigned is still a block")
+    match pcapngblock.block_type(9999)
+        PcapngBlockOther(code) => test.assert(code == 9999)
+        _                      => test.fail("9999 is not a block type this package decodes")
+
+@test
+fn test_the_blocks_that_decode_whole_refuse_a_body_they_cannot_hold() [io]
+    let o = PcapLittleEndian
+    test.case("a section body shorter than the fields it must carry")
+    match pcapngblock.parse_section(list.zeros(15), 0)
+        Ok(_)  => test.fail("a section header's fields are sixteen octets")
+        Err(e) => test.assert(pcaperror.code(e) == "truncated")
+    test.case("a section body whose options run past it")
+    var section: [u8] = []
+    put_u32(section, 439041101, o)
+    put_u16(section, 1, o)
+    put_u16(section, 0, o)
+    put_i64(section, 0 - 1, o)
+    list.append(section, [0x09 as u8, 0x00 as u8, 0xFF as u8, 0x00 as u8])
+    match pcapngblock.parse_section(section, 0)
+        Ok(_)  => test.fail("an option's length is inside its block")
+        Err(e) => test.assert(pcaperror.code(e) == "bad_option")
+    test.case("and a section that states its own length states a number")
+    var sized: [u8] = []
+    put_u32(sized, 439041101, o)
+    put_u16(sized, 1, o)
+    put_u16(sized, 0, o)
+    put_i64(sized, 4096, o)
+    match pcapngblock.parse_section(sized, 0)
+        Err(e) => test.fail("the section this suite built: ${e.message()}")
+        Ok(s)  =>
+            match pcapngblock.section_length(s)
+                Some(n) => test.assert(n == 4096)
+                None    => test.fail("this section stated its length")
+
+    test.case("an interface body shorter than its two fields")
+    match pcapngblock.parse_interface(list.zeros(7), o, 0, 64, 0)
+        Ok(_)  => test.fail("a link type and a snapshot length are eight octets")
+        Err(e) => test.assert(pcaperror.code(e) == "truncated")
+    test.case("an interface whose if_tsresol is not a resolution")
+    var iface: [u8] = []
+    put_u16(iface, 1, o)
+    put_u16(iface, 0, o)
+    put_u32(iface, 262144, o)
+    put_u16(iface, 9, o)
+    put_u16(iface, 1, o)
+    list.append(iface, [200 as u8, 0x00 as u8, 0x00 as u8, 0x00 as u8])
+    match pcapngblock.parse_interface(iface, o, 0, 64, 0)
+        Ok(_)  => test.fail("2^72 ticks per second is not a resolution")
+        Err(e) => test.assert(pcaperror.code(e) == "bad_resolution")
+    test.case("and an if_tsoffset that is not the eight octets the format gives it")
+    // A constructor has no byte order and reads no offset at all; the
+    // reading is the strict one, and a value that is not eight octets
+    // is zero rather than a number read out of the wrong width.
+    var narrow: [u8] = []
+    put_u16(narrow, 1, o)
+    put_u16(narrow, 0, o)
+    put_u32(narrow, 262144, o)
+    put_u16(narrow, 14, o)
+    put_u16(narrow, 4, o)
+    list.append(narrow, list.zeros(4))
+    match pcapngblock.parse_interface(narrow, o, 0, 64, 0)
+        Err(e) => test.fail("a four-octet if_tsoffset is not a fault: ${e.message()}")
+        Ok(i)  => test.assert(i.offset_seconds == 0)
+    test.case("and the constructor's own resolution falls back rather than refusing")
+    let loose = pcapngblock.interface(0, PcapLinkEthernet, 262144,
+                                      [pcapngopt.option(9, [200 as u8])])
+    test.assert(loose.resolution == pcapts.micros())
+
+    test.case("a name record whose length runs past the block")
+    var names: [u8] = []
+    put_u16(names, 1, o)
+    put_u16(names, 1024, o)
+    match pcapngblock.parse_name_resolution(names, o, 64, 0)
+        Ok(_)  => test.fail("a record's length is inside the block that holds it")
+        Err(e) => test.assert(pcaperror.code(e) == "bad_name_record")
+    test.case("an IPv4 record shorter than an address")
+    var v4: [u8] = []
+    put_u16(v4, 1, o)
+    put_u16(v4, 2, o)
+    list.append(v4, [0x0A as u8, 0x00 as u8])
+    match pcapngblock.parse_name_resolution(v4, o, 64, 0)
+        Ok(_)  => test.fail("an IPv4 address is four octets")
+        Err(e) => test.assert(pcaperror.code(e) == "bad_name_record")
+    test.case("an IPv6 record shorter than an address")
+    var v6: [u8] = []
+    put_u16(v6, 2, o)
+    put_u16(v6, 8, o)
+    list.append(v6, list.zeros(8))
+    match pcapngblock.parse_name_resolution(v6, o, 64, 0)
+        Ok(_)  => test.fail("an IPv6 address is sixteen octets")
+        Err(e) => test.assert(pcaperror.code(e) == "bad_name_record")
+    test.case("an IPv6 record, a name without its NUL, and a type nobody defined")
+    // Two records run back to back and then ONE end marker: the
+    // type-0 record ends the LIST, so everything after it is options.
+    var mixed: [u8] = []
+    put_u16(mixed, 2, o)
+    put_u16(mixed, 18, o)
+    list.append(mixed, list.zeros(16))
+    list.append(mixed, [0x61 as u8, 0x62 as u8])
+    // The record's value is padded to four octets, so two zeros
+    // separate it from the record after it.
+    list.append(mixed, list.zeros(2))
+    put_u16(mixed, 3, o)
+    put_u16(mixed, 2, o)
+    list.append(mixed, [0x01 as u8, 0x02 as u8])
+    put_u16(mixed, 0, o)
+    put_u16(mixed, 0, o)
+    match pcapngblock.parse_name_resolution(mixed, o, 64, 0)
+        Err(e) => test.fail("the records this suite built: ${e.message()}")
+        Ok(n)  =>
+            test.assert(list.len(n.records) == 2)
+            // The name that no NUL closes is the name the record has:
+            // it runs to the end of the record's value.
+            test.assert(list.len(n.records[0].names) == 1)
+            test.assert(n.records[0].names[0] == "ab")
+            // A record type that is neither address type carries its
+            // value as the address and names nothing.
+            test.assert(n.records[1].record_type == 3)
+            test.assert(list.len(n.records[1].names) == 0)
+            test.assert(list.len(n.records[1].address) == 2)
+    test.case("and a name block whose options run past it")
+    var names_opt: [u8] = []
+    put_u16(names_opt, 0, o)
+    put_u16(names_opt, 0, o)
+    list.append(names_opt, [0x09 as u8, 0x00 as u8, 0xFF as u8, 0x00 as u8])
+    match pcapngblock.parse_name_resolution(names_opt, o, 64, 0)
+        Ok(_)  => test.fail("an option's length is inside its block")
+        Err(e) => test.assert(pcaperror.code(e) == "bad_option")
+
+    test.case("a statistics body shorter than its three fields")
+    match pcapngblock.parse_statistics(list.zeros(11), o, 64, 0)
+        Ok(_)  => test.fail("an interface identifier and a count are twelve octets")
+        Err(e) => test.assert(pcaperror.code(e) == "truncated")
+    test.case("a statistics body whose options run past it")
+    var stats: [u8] = []
+    put_u32(stats, 0, o)
+    put_u32(stats, 0, o)
+    put_u32(stats, 0, o)
+    list.append(stats, [0x09 as u8, 0x00 as u8, 0xFF as u8, 0x00 as u8])
+    match pcapngblock.parse_statistics(stats, o, 64, 0)
+        Ok(_)  => test.fail("an option's length is inside its block")
+        Err(e) => test.assert(pcaperror.code(e) == "bad_option")
+    test.case("and a count comes back through the eight octets the format gives it")
+    let counted = pcapngblock.statistics(0, pcapts.timestamp(0),
+                       [pcapngopt.option(4, i64_octets(99, o))])
+    match pcapngblock.packets_received(counted, o)
+        Some(n) => test.assert(n == 99)
+        None    => test.fail("isb_ifrecv was stated")
+
+@test
+fn test_an_options_shape_is_what_says_how_it_reads_and_the_guards_agree() [io]
+    test.case("a one-octet option is one octet")
+    match pcapngopt.octet_of(pcapngopt.option(9, [9 as u8]))
+        Some(v) => test.assert(v == 9)
+        None    => test.fail("if_tsresol is one octet")
+    match pcapngopt.octet_of(pcapngopt.option(9, [9 as u8, 0 as u8]))
+        Some(_) => test.fail("two octets are not the one if_tsresol is")
+        None    => test.assert(true)
+    test.case("a four-octet option is four octets")
+    match pcapngopt.u32_of(pcapngopt.option(2, [0x01 as u8, 0 as u8, 0 as u8, 0 as u8]),
+                           PcapLittleEndian)
+        Some(v) => test.assert(v == 1)
+        None    => test.fail("epb_flags is four octets")
+    match pcapngopt.u32_of(pcapngopt.option(2, list.zeros(3)), PcapLittleEndian)
+        Some(_) => test.fail("three octets are not a four-octet option")
+        None    => test.assert(true)
+    test.case("and an eight-octet one is eight")
+    match pcapngopt.u64_of(pcapngopt.option(8, i64_octets(7, PcapLittleEndian)),
+                           PcapLittleEndian)
+        Some(v) => test.assert(v == 7)
+        None    => test.fail("if_speed is eight octets")
+    match pcapngopt.u64_of(pcapngopt.option(8, list.zeros(4)), PcapLittleEndian)
+        Some(_) => test.fail("four octets are not an eight-octet option")
+        None    => test.assert(true)
+    test.case("an option's own length is its value, its header and its padding")
+    test.assert(pcapngopt.padded_length(pcapngopt.option(9, list.zeros(1))) == 8)
+    test.assert(pcapngopt.padding_for(1) == 3)
+    test.assert(pcapngopt.padding_for(4) == 0)
+    test.assert(pcapngopt.padding_for(0) == 0)
+    // A length no option can have is still a length a caller can ask
+    // about: it is not a whole number of octets and nothing is padded.
+    test.assert(pcapngopt.padding_for(0 - 1) == 0)
+    test.case("and text comes back as the text it was written as")
+    test.assert(pcapngopt.text_of(pcapngopt.comment("eth0 at the edge")) == "eth0 at the edge")
+    test.case("an option whose length runs past its area is refused, not clamped")
+    let area = [0x09 as u8, 0x00 as u8, 0xFF as u8, 0x00 as u8]
+    match pcapngopt.parse_options(area, PcapLittleEndian, 4, 0)
+        Ok(_)  => test.fail("the option at 0 says it is 255 octets long")
+        Err(e) =>
+            test.assert(pcaperror.code(e) == "bad_option")
+            test.assert(pcaperror.at(e) == 0)
+
+@test
+fn test_the_binary_resolutions_convert_through_the_second_they_live_in() [io]
+    // A binary resolution is a power of two of ticks per second, which
+    // is what a counter clock gives a capture.  The conversions have
+    // to answer at every exponent the format allows: below thirty,
+    // where a tick is coarser than a nanosecond, and above, where it
+    // is finer and the answer is truncated rather than rounded.
+    test.case("a binary count as a Unix instant")
+    let u = pcapts.to_unix(pcapts.timestamp(3 * 1024 + 5), PcapBinaryResolution(10), 0)
+    test.assert(u.seconds == 3)
+    // Five ticks at 1024 per second, in nanoseconds: 5 * 10^9 / 1024.
+    test.assert(u.nanoseconds == 4882812)
+    test.case("and the whole seconds of an exponent a signed Int cannot shift")
+    // 2^63 ticks per second has no holdable tick count, and the shift
+    // is the one operation that still answers it.
+    let big = pcapts.to_unix(pcapts.timestamp(9223372036854775807),
+                             PcapBinaryResolution(63), 0)
+    test.assert(big.seconds == 0)
+    test.assert(big.nanoseconds == 999999999)
+    test.case("a decimal exponent above nine, where a tick is finer than a nanosecond")
+    let fine = pcapts.to_unix(pcapts.timestamp(1500000000000), PcapDecimalResolution(12), 0)
+    test.assert(fine.seconds == 1)
+    test.assert(fine.nanoseconds == 500000000)
+    test.case("and a binary one above thirty")
+    let finer = pcapts.to_unix(pcapts.timestamp(2199023255552 + 1073741824),
+                               PcapBinaryResolution(40), 0)
+    test.assert(finer.seconds == 2)
+    test.assert(finer.nanoseconds == 976562)
+
+    test.case("and a Unix instant as a count, at both kinds of exponent")
+    match pcapts.from_unix(pcapts.unix_time(3, 500000000), PcapBinaryResolution(10), 0)
+        Ok(t)  => test.assert(pcapts.ticks(t) == 3 * 1024 + 512)
+        Err(e) => test.fail("500000000 nanoseconds at 1024 per second: ${e.message()}")
+    // One tick at 2^9 ticks per second is 1953125 nanoseconds, and the
+    // count it converts to at 2^40 is exactly 2^31 — which is the
+    // reason the exponent above thirty is written as two shifts.
+    match pcapts.from_unix(pcapts.unix_time(1, 1953125), PcapBinaryResolution(40), 0)
+        Ok(t)  => test.assert(pcapts.ticks(t) == 1099511627776 + 2147483648)
+        Err(e) => test.fail("1953125 nanoseconds at 2^40: ${e.message()}")
+    match pcapts.from_unix(pcapts.unix_time(0, 500), PcapDecimalResolution(12), 0)
+        Ok(t)  => test.assert(pcapts.ticks(t) == 500 * 1000)
+        Err(e) => test.fail("500 nanoseconds at 10^-12: ${e.message()}")
+    test.case("a timestamp before its interface's own epoch is refused")
+    match pcapts.from_unix(pcapts.unix_time(10, 0), pcapts.micros(), 3600)
+        Ok(_)  => test.fail("ten seconds is before an epoch of one hour")
+        Err(e) => test.assert(pcaperror.is_caller_fault(e))
+    test.case("and an octet that is not a resolution")
+    match pcapts.resolution_of_tsresol(256)
+        Ok(_)  => test.fail("a tsresol octet is eight bits")
+        Err(e) => test.assert(pcaperror.code(e) == "bad_resolution")
+    match pcapts.resolution_of_tsresol(0 - 1)
+        Ok(_)  => test.fail("a tsresol octet is unsigned")
+        Err(e) => test.assert(pcaperror.code(e) == "bad_resolution")
+    match pcapts.resolution_of_tsresol(200)
+        Ok(_)  => test.fail("2^72 ticks per second is not a resolution")
+        Err(e) => test.assert(pcaperror.code(e) == "bad_resolution")
+    test.case("an exponent a resolution can hold becomes the octet that states it")
+    match pcapts.tsresol_octet(PcapBinaryResolution(16))
+        Ok(octet) => test.assert(octet == 128 + 16)
+        Err(e)    => test.fail("2^16 is a resolution: ${e.message()}")
+    match pcapts.tsresol_octet(PcapBinaryResolution(128))
+        Ok(_)  => test.fail("128 + 128 does not fit a tsresol octet")
+        Err(e) => test.assert(pcaperror.is_caller_fault(e))
+    test.case("and whether an instant survives the resolution it is written at")
+    test.assert(pcapts.is_exact(pcapts.unix_time(1, 1), PcapDecimalResolution(12)))
+    test.assert(pcapts.is_exact(pcapts.unix_time(1, 1953125), PcapBinaryResolution(9)))
+    test.assert(not pcapts.is_exact(pcapts.unix_time(1, 1), PcapBinaryResolution(9)))
+    test.assert(pcapts.is_exact(pcapts.unix_time(1, 125000000), PcapBinaryResolution(3)))
+    test.assert(not pcapts.is_exact(pcapts.unix_time(1, 1), PcapBinaryResolution(3)))
+
+@test
+fn test_the_writer_states_what_a_caller_left_out_and_refuses_the_rest() [io]
+    let o = PcapLittleEndian
+    test.case("a section whose own length the writer knew")
+    let sized = pcapngblock.section(o, 1, 0, Some(4096), [], 0)
+    let written = octets_of(pcapwrite.section_header(sized))
+    match pcapbyte.read_i64(list.slice(written, 16, 24), 0, o)
+        Some(n) => test.assert(n == 4096)
+        None    => test.fail("the section's length field is eight octets")
+    test.case("an interface's description, which is written only when it is stated")
+    let described = pcapngblock.interface(0, PcapLinkEthernet, 262144,
+                                         [pcapngopt.option(3, utf8_of("the edge port"))])
+    let iface_bytes = octets_of(pcapwrite.interface_description(described, o))
+    match pcapngblock.parse_interface(list.slice(iface_bytes, 8, list.len(iface_bytes) - 4),
+                                      o, 0, 64, 8)
+        Err(e) => test.fail("the interface this suite wrote: ${e.message()}")
+        Ok(i)  => test.assert(i.description == "the edge port")
+    test.case("a packet whose original length is below the octets it kept")
+    let short = pcapwrite.out_packet(0, pcapts.timestamp(0), 2, list.zeros(8))
+    match pcapwrite.enhanced_packet(short, [], o, pcapts.micros())
+        Ok(_)  => test.fail("two octets on the wire cannot hold eight saved")
+        Err(e) => test.assert(pcaperror.is_caller_fault(e))
+    test.case("and a negative tick count at a binary resolution, whose message says so")
+    let back = pcapwrite.whole_packet(0, pcapts.timestamp(0 - 1), list.zeros(4))
+    match pcapwrite.enhanced_packet(back, [], o, PcapBinaryResolution(3))
+        Ok(_)  => test.fail("a timestamp before the epoch is not writable")
+        Err(e) =>
+            test.assert(pcaperror.is_caller_fault(e))
+            test.assert(str.contains(e.message(), "2^-3"))
+    test.case("an IPv6 name record whose address is not the width its type says")
+    let bad6 = pcapngblock.name_resolution(
+                   [pcapngblock.name_record(2, list.zeros(6), ["gw"])], [])
+    match pcapwrite.name_resolution(bad6, o)
+        Ok(_)  => test.fail("an IPv6 address is sixteen octets")
+        Err(e) => test.assert(pcaperror.is_caller_fault(e))
+    test.case("and the field widths every read and write of a word refuses")
+    match pcapbyte.read_u16([0x01 as u8], 0, o)
+        Some(_) => test.fail("one octet is not two")
+        None    => test.assert(true)
+    match pcapbyte.read_u64(list.zeros(7), 0, o)
+        Some(_) => test.fail("seven octets are not eight")
+        None    => test.assert(true)
+    match pcapbyte.read_i32(list.zeros(1), 0, o)
+        Some(_) => test.fail("one octet is not four")
+        None    => test.assert(true)
+    match pcapbyte.write_i32(2147483648, o)
+        Ok(_)  => test.fail("a signed 32-bit field holds up to 2147483647")
+        Err(e) => test.assert(pcaperror.is_caller_fault(e))
+    match pcapbyte.write_i32(0 - 2147483649, o)
+        Ok(_)  => test.fail("a signed 32-bit field holds down to -2147483648")
+        Err(e) => test.assert(pcaperror.is_caller_fault(e))
+
+// One classic record whose two length fields are stated rather than
+// derived from the payload: the only way to write a record claiming to
+// have saved more octets than were on the wire, or fewer.
+fn classic_record_saying(cap: Int, orig: Int, payload: [u8]) -> [u8]
+    var out: [u8] = []
+    put_u32(out, 0, PcapLittleEndian)
+    put_u32(out, 0, PcapLittleEndian)
+    put_u32(out, cap, PcapLittleEndian)
+    put_u32(out, orig, PcapLittleEndian)
+    list.append(out, payload)
+    out
+
+// A Simple Packet Block of `payload`, claiming `orig` octets on the
+// wire.  It states the original length and nothing else: the captured
+// length is the number a reader derives from the block's own length.
+fn ng_simple(o: PcapByteOrder, orig: Int, payload: [u8]) -> [u8]
+    var out: [u8] = []
+    let n = list.len(payload)
+    let total = 16 + n + pcapngopt.padding_for(n)
+    put_u32(out, 3, o)
+    put_u32(out, total, o)
+    put_u32(out, orig, o)
+    list.append(out, payload)
+    list.append(out, list.zeros(pcapngopt.padding_for(n)))
+    put_u32(out, total, o)
+    out
+
+// An Enhanced Packet Block written a field at a time, so that a block
+// whose length, captured length or options are the broken part can be
+// built.  Everything a well-formed block puts between its framing is
+// the caller's.
+fn ng_packet_loose(o: PcapByteOrder, total: Int, cap: Int, orig: Int, payload: [u8],
+                   options: [u8]) -> [u8]
+    var out: [u8] = []
+    put_u32(out, 6, o)
+    put_u32(out, total, o)
+    put_u32(out, 0, o)
+    put_u32(out, 0, o)
+    put_u32(out, 0, o)
+    put_u32(out, cap, o)
+    put_u32(out, orig, o)
+    list.append(out, payload)
+    list.append(out, list.zeros(pcapngopt.padding_for(cap)))
+    list.append(out, options)
+    put_u32(out, total, o)
+    out
+
+// A section's 28 octets with `count` options of code 9999 and length
+// zero between its fields and its trailing length copy.
+fn ng_section_with_options(o: PcapByteOrder, count: Int) -> [u8]
+    var out: [u8] = []
+    let total = 28 + 4 * count
+    put_u32(out, 168627466, o)
+    put_u32(out, total, o)
+    put_u32(out, 439041101, o)
+    put_u16(out, 1, o)
+    put_u16(out, 0, o)
+    put_i64(out, 0 - 1, o)
+    var i = 0
+    while i < count
+        list.append(out, [0x0F as u8, 0x27 as u8, 0x00 as u8, 0x00 as u8])
+        i = i + 1
+    put_u32(out, total, o)
+    out
+
+// A Name Resolution Block whose one record is of the type said and
+// claims `length` octets of value, of which `value` are there.
+fn ng_names_claiming(o: PcapByteOrder, record_type: Int, length: Int, value: [u8]) -> [u8]
+    var body: [u8] = []
+    put_u16(body, record_type, o)
+    put_u16(body, length, o)
+    list.append(body, value)
+    // A block's total length is a multiple of four, so the body is
+    // padded to one whatever the record claims.
+    list.append(body, list.zeros(pcapngopt.padding_for(list.len(body))))
+    var out: [u8] = []
+    let total = 12 + list.len(body) + 4
+    put_u32(out, 4, o)
+    put_u32(out, total, o)
+    list.append(out, body)
+    put_u32(out, total, o)
+    out
+
+@test
+fn test_a_simple_packet_blocks_captured_length_is_the_one_its_own_length_gives() [io]
+    // A Simple Packet Block states no captured length, so the reader
+    // derives one: the block's own length less its framing, clamped by
+    // the packet's original length and by the interface's snapshot
+    // length, with the padding left in the block's tail so that the
+    // subtraction is exact.
+    let head = ng_section(PcapLittleEndian)
+    let iface = ng_interface(PcapLittleEndian, 262144, 6)
+    let side = list.concat(head, iface)
+    let eight = [0x01 as u8, 0x02 as u8, 0x03 as u8, 0x04 as u8,
+                 0x05 as u8, 0x06 as u8, 0x07 as u8, 0x08 as u8]
+
+    test.case("a packet the block kept whole")
+    let whole = ng_simple(PcapLittleEndian, 8, eight)
+    let file = list.concat(side, whole)
+    match pcapread.feed(a_fresh_reader(), file)
+        Err(e)  => test.fail("a Simple Packet Block is well formed: ${e.message()}")
+        Ok(fed) =>
+            test.assert(list.len(fed.events) == 5)
+            match fed.events[2]
+                PcapPacketStart(p) =>
+                    test.assert(p.captured_length == 8)
+                    test.assert(p.original_length == 8)
+                    test.assert(not pcaphdr.is_truncated(p))
+                    // The block carries no timestamp, and the zero it
+                    // does not carry must not read as one.
+                    test.assert(not pcaphdr.has_timestamp(p))
+                    match p.origin
+                        PcapFromSimpleBlock => test.assert(true)
+                        _                   => test.fail("this is a Simple Packet Block")
+                _                  => test.fail("a Simple Packet Block starts a packet")
+            match fed.events[0]
+                PcapSection(_) => test.assert(true)
+                _              => test.fail("the section first")
+            match fed.events[3]
+                PcapBytes(span) => test.assert(span.length == 8)
+                _               => test.fail("the packet's octets come as a span")
+            match fed.events[4]
+                PcapBodyDone(options) => test.assert(list.len(options) == 0)
+                _                     => test.fail("and then the body is over")
+            test.assert(pcapread.offset(fed.reader) == list.len(file))
+
+    test.case("a packet the block says was longer on the wire")
+    let cut = list.concat(side, ng_simple(PcapLittleEndian, 60, eight))
+    match pcapread.feed(a_fresh_reader(), cut)
+        Err(e)  => test.fail("a claim of sixty octets is not malformed: ${e.message()}")
+        Ok(fed) =>
+            match fed.events[2]
+                PcapPacketStart(p) =>
+                    // Sixty could not have been saved in a nineteen
+                    // octet body, so the captured length is what the
+                    // block's own length allows.
+                    test.assert(p.captured_length == 8)
+                    test.assert(p.original_length == 60)
+                    test.assert(pcaphdr.is_truncated(p))
+                _                  => test.fail("the packet the block carried")
+
+    test.case("and a packet the interface's snapshot length cuts")
+    let short = ng_interface(PcapLittleEndian, 4, 6)
+    let clipped = list.concat(list.concat(head, short),
+                              ng_simple(PcapLittleEndian, 8, eight))
+    match pcapread.feed(a_fresh_reader(), clipped)
+        Err(e)  => test.fail("a snapshot length of four is not malformed: ${e.message()}")
+        Ok(fed) =>
+            match fed.events[2]
+                PcapPacketStart(p) =>
+                    test.assert(p.captured_length == 4)
+                    test.assert(p.original_length == 8)
+                    test.assert(pcaphdr.is_truncated(p))
+                _                  => test.fail("the packet the interface cut")
+            match fed.events[3]
+                PcapBytes(span) => test.assert(span.length == 4)
+                _               => test.fail("four octets come back, not eight")
+
+    test.case("a block whose derived length is above the caller's limit")
+    let big = ng_simple(PcapLittleEndian, 4096, list.zeros(4096))
+    let over = list.concat(side, big)
+    match pcapread.feed(pcapread.reader(pcapread.embedded_limits()), over)
+        Err(e) => test.assert(pcaperror.code(e) == "captured_too_large")
+        Ok(_)  => test.fail("4096 octets is above an embedded captured length")
+
+    test.case("and a packet block in a section that described no interface")
+    // A Simple Packet Block names no interface, so it belongs to the
+    // first one — and a section that described none has no first one,
+    // which is a file a tool has to refuse rather than guess at.
+    let orphan = list.concat(head, ng_simple(PcapLittleEndian, 4,
+                                             [0x01 as u8, 0x02 as u8, 0x03 as u8, 0x04 as u8]))
+    match pcapread.feed(a_fresh_reader(), orphan)
+        Err(e) => test.assert(pcaperror.code(e) == "no_interface")
+        Ok(_)  => test.fail("a section with no interface has no interface zero")
+
+@test
+fn test_a_chunk_that_ends_inside_a_block_this_package_skips() [io]
+    // The skip is the third way a body moves: nothing is held, nothing
+    // is handed out, and the octets are counted so that the next block
+    // starts where it says it does.  A chunk that ends inside one must
+    // leave the reader asking for the rest, and `finish` there must be
+    // the truncation and not the clean end.
+    let first = list.concat(ng_section(PcapLittleEndian),
+                            ng_interface(PcapLittleEndian, 262144, 6))
+    let obsolete = ng_obsolete(PcapLittleEndian)
+
+    match pcapread.feed(a_fresh_reader(), first)
+        Err(e)  => test.fail("a section and an interface: ${e.message()}")
+        Ok(fed) =>
+            test.assert(list.len(fed.events) == 2)
+            test.assert(fed.consumed == 60)
+            test.case("a chunk holding the prefix and half the body")
+            match pcapread.feed(fed.reader, list.slice(obsolete, 0, 20))
+                Err(e)   => test.fail("a prefix of a block is not malformed: ${e.message()}")
+                Ok(part) =>
+                    // The event is the block's, and it comes when the
+                    // block's type and length are read: a rewriter has
+                    // to know what it is dropping before the octets
+                    // are dropped.
+                    test.assert(list.len(part.events) == 1)
+                    match part.events[0]
+                        PcapSkipped(b) =>
+                            test.assert(b.kind == PcapngObsoletePacket)
+                            test.assert(b.total_length == 32)
+                            test.assert(b.at == 60)
+                        _              => test.fail("a block this package does not decode is an event")
+                    test.assert(part.consumed == 20)
+                    test.assert(pcapread.offset(part.reader) == 80)
+                    test.assert(not pcapread.body_open(part.reader))
+                    match pcapread.needs(part.reader)
+                        Some(n) => test.assert(n == 8)
+                        None    => test.fail("the block's tail is still to come")
+                    test.case("and an empty chunk is nothing more to do")
+                    match pcapread.feed(part.reader, [])
+                        Err(e)   => test.fail("no octets is not a fault: ${e.message()}")
+                        Ok(none) =>
+                            test.assert(list.len(none.events) == 0)
+                            test.assert(none.consumed == 0)
+                            match pcapread.needs(none.reader)
+                                Some(n) => test.assert(n == 8)
+                                None    => test.fail("still the same tail")
+                            test.case("a stream that ends there was cut short")
+                            // A file whose last block is half present is
+                            // a killed tcpdump, and the number of octets
+                            // missing is everything the length promised.
+                            finish_truncated(none.reader)
+                            test.case("and the rest of the block ends it cleanly")
+                            match pcapread.feed(none.reader, list.slice(obsolete, 20, 32))
+                                Err(e)   => test.fail("the rest of the block: ${e.message()}")
+                                Ok(rest) =>
+                                    test.assert(list.len(rest.events) == 0)
+                                    test.assert(pcapread.offset(rest.reader) == 92)
+                                    finish_whole(rest.reader)
+
+@test
+fn test_the_end_of_the_stream_is_judged_by_where_the_reader_stopped() [io]
+    // `finish` is not a formality: a file that ends between blocks is
+    // a whole capture, and one that ends inside a block is a damaged
+    // one.  The reader knows which it is because it knows where it
+    // stopped, and every one of those places is a case here.
+    test.case("a stream with no octets at all")
+    finish_whole(a_fresh_reader())
+
+    test.case("a classic file whose last record is whole")
+    let classic = list.concat(classic_header(),
+                              classic_record([0x01 as u8, 0x02 as u8, 0x03 as u8, 0x04 as u8]))
+    match pcapread.feed(a_fresh_reader(), classic)
+        Err(e)  => test.fail("a whole classic capture: ${e.message()}")
+        Ok(fed) => finish_whole(fed.reader)
+
+    test.case("a pcapng file whose last block is whole")
+    let side = list.concat(ng_section(PcapLittleEndian),
+                           ng_interface(PcapLittleEndian, 262144, 6))
+    match pcapread.feed(a_fresh_reader(), side)
+        Err(e)  => test.fail("a section and an interface: ${e.message()}")
+        Ok(fed) => finish_whole(fed.reader)
+
+    test.case("a classic record whose octets were still on their way")
+    // The record header promised eight octets and three arrived.  The
+    // offset in the refusal is how far the reader had consumed, and
+    // the number missing is the five the length field did not get.
+    let cut = list.concat(classic_header(),
+                          classic_record_saying(8, 8, [0x01 as u8, 0x02 as u8, 0x03 as u8]))
+    match pcapread.feed(a_fresh_reader(), cut)
+        Err(_)  => test.fail("a prefix of a record is not malformed")
+        Ok(fed) =>
+            test.assert(pcapread.body_open(fed.reader))
+            finish_truncated(fed.reader)
+            test.assert(pcapread.offset(fed.reader) == 43)
+
+    test.case("and an Enhanced Packet Block's octets likewise")
+    let block = ng_packet(PcapLittleEndian, 0,
+                          [0x01 as u8, 0x02 as u8, 0x03 as u8, 0x04 as u8,
+                           0x05 as u8, 0x06 as u8, 0x07 as u8, 0x08 as u8])
+    let file = list.concat(side, block)
+    // The section, the interface, the block's twenty-eight octet head
+    // and five of the eight octets it saved.
+    let part = list.slice(file, 0, 60 + 28 + 5)
+    match pcapread.feed(a_fresh_reader(), part)
+        Err(_)  => test.fail("a prefix of a block is not malformed")
+        Ok(fed) =>
+            match pcapread.needs(fed.reader)
+                Some(n) => test.assert(n == 3)
+                None    => test.fail("the captured length has been read")
+            finish_truncated(fed.reader)
+            test.assert(pcapread.offset(fed.reader) == 93)
+
+    test.case("a skip the caller's chunk cut in half")
+    let skipped = list.concat(side, ng_obsolete(PcapLittleEndian))
+    match pcapread.feed(a_fresh_reader(), list.slice(skipped, 0, 80))
+        Err(_)  => test.fail("a prefix of a block is not malformed")
+        Ok(fed) => finish_truncated(fed.reader)
+
+@test
+fn test_a_block_the_reader_holds_whole_is_refused_on_its_own_terms() [io]
+    // Every block this package decodes is held whole before it is
+    // decoded, because its length is what says where it ends.  That is
+    // where a body's own faults are found — and where the caller's
+    // limits on what a body may hold are applied.
+    let head = ng_section(PcapLittleEndian)
+    let iface = ng_interface(PcapLittleEndian, 262144, 6)
+    let side = list.concat(head, iface)
+
+    test.case("a section carrying more options than the caller allows")
+    // The section's own options are read with the format's default
+    // limit, because a section is what says what the rest of the file
+    // may be; the caller's limit is applied to the answer, because
+    // it is the answer that is held.
+    let wide = ng_section_with_options(PcapLittleEndian, 33)
+    match pcapread.feed(pcapread.reader(pcapread.embedded_limits()), wide)
+        Err(e) => test.assert(pcaperror.code(e) == "too_many_options")
+        Ok(_)  => test.fail("an embedded reader allows thirty-two options")
+
+    test.case("a section describing more interfaces than the caller allows")
+    var many: [u8] = []
+    list.append(many, head)
+    var i = 0
+    while i < 5
+        list.append(many, ng_interface(PcapLittleEndian, 262144, 6))
+        i = i + 1
+    match pcapread.feed(pcapread.reader(pcapread.embedded_limits()), many)
+        Err(e) =>
+            test.assert(pcaperror.code(e) == "too_many_options")
+            test.assert(pcaperror.at(e) == 28 + 4 * 32)
+        Ok(_)  => test.fail("an embedded reader allows four interfaces")
+
+    test.case("a name record whose address is not the width its type says")
+    let short_record = ng_names_claiming(PcapLittleEndian, 1, 2, [0x0A as u8, 0x00 as u8])
+    match pcapread.feed(a_fresh_reader(), list.concat(side, short_record))
+        Err(e) => test.assert(pcaperror.code(e) == "bad_name_record")
+        Ok(_)  => test.fail("an IPv4 address is four octets")
+
+    test.case("a statistics block whose options run past it")
+    var stats: [u8] = []
+    put_u32(stats, 5, PcapLittleEndian)
+    put_u32(stats, 28, PcapLittleEndian)
+    put_u32(stats, 0, PcapLittleEndian)
+    put_u32(stats, 0, PcapLittleEndian)
+    put_u32(stats, 0, PcapLittleEndian)
+    list.append(stats, [0x09 as u8, 0x00 as u8, 0xFF as u8, 0x00 as u8])
+    put_u32(stats, 28, PcapLittleEndian)
+    match pcapread.feed(a_fresh_reader(), list.concat(side, stats))
+        Err(e) => test.assert(pcaperror.code(e) == "bad_option")
+        Ok(_)  => test.fail("an option's length is inside its block")
+
+    test.case("an packet block whose options run past it")
+    let bad_tail = ng_packet_loose(PcapLittleEndian, 40, 4, 4,
+                                   [0x01 as u8, 0x02 as u8, 0x03 as u8, 0x04 as u8],
+                                   [0x09 as u8, 0x00 as u8, 0xFF as u8, 0x00 as u8])
+    match pcapread.feed(a_fresh_reader(), list.concat(side, bad_tail))
+        Err(e) => test.assert(pcaperror.code(e) == "bad_option")
+        Ok(_)  => test.fail("the tail's options are inside the block")
+
+    test.case("and a packet block smaller than the octets it says it saved")
+    // Thirty-two octets of block cannot hold a twenty-eight octet
+    // head, four octets of octets, the padding and the trailing copy
+    // of the length.
+    let thin = ng_packet_loose(PcapLittleEndian, 32, 4, 4,
+                               [0x01 as u8, 0x02 as u8, 0x03 as u8, 0x04 as u8], [])
+    match pcapread.feed(a_fresh_reader(), list.concat(side, thin))
+        Err(e) =>
+            test.assert(pcaperror.code(e) == "bad_block_length")
+            test.assert(pcaperror.at(e) == 60)
+        Ok(_)  => test.fail("a block is at least its own framing")
+
+@test
+fn test_a_classic_record_is_measured_before_its_octets_are_read() [io]
+    // A classic record's three numbers are its own: how many octets it
+    // saved, how many were on the wire, and where the record begins.
+    // Each is checked where it is read, so that a file claiming
+    // something impossible is refused before the octets it claims are
+    // waited for.
+    test.case("a header stating a version this package does not read")
+    match pcapread.feed(a_fresh_reader(), header_stating(PcapMagicMicrosecondSwapped, 3))
+        Err(e) => test.assert(pcaperror.code(e) == "bad_version")
+        Ok(_)  => test.fail("this header's version is not this package's")
+
+    test.case("a record claiming more saved octets than were on the wire")
+    let impossible = list.concat(classic_header(), classic_record_saying(8, 4, []))
+    match pcapread.feed(a_fresh_reader(), impossible)
+        Err(e) =>
+            test.assert(pcaperror.code(e) == "captured_exceeds_original")
+            test.assert(pcaperror.at(e) == 24)
+        Ok(_)  => test.fail("eight saved octets of a four octet packet")
+
+    test.case("and a record above the caller's captured length")
+    let huge = list.concat(classic_header(), classic_record_saying(4096, 4096, []))
+    match pcapread.feed(pcapread.reader(pcapread.embedded_limits()), huge)
+        Err(e) => test.assert(pcaperror.code(e) == "captured_too_large")
+        Ok(_)  => test.fail("4096 octets is above an embedded captured length")
+
+@test
+fn test_a_payload_of_no_octets_is_still_the_pair_of_events() [io]
+    // The format allows a packet that saved nothing — a zero snapshot
+    // length, or a header-only capture — and a caller still has to see
+    // the packet start and its end, or a program counting packets by
+    // events counts this one as a packet header with nothing after it.
+    let head = ng_section(PcapLittleEndian)
+    let iface = ng_interface(PcapLittleEndian, 262144, 6)
+    let side = list.concat(head, iface)
+
+    test.case("a classic record saving nothing")
+    let file = list.concat(classic_header(), classic_record([]))
+    match pcapread.feed(a_fresh_reader(), file)
+        Err(e)  => test.fail("a record of sixteen octets: ${e.message()}")
+        Ok(fed) =>
+            test.assert(list.len(fed.events) == 3)
+            match fed.events[1]
+                PcapPacketStart(p) =>
+                    test.assert(p.captured_length == 0)
+                    test.assert(p.original_length == 0)
+                _                  => test.fail("the record is a packet")
+            match fed.events[2]
+                PcapBodyDone(_) => test.assert(true)
+                _               => test.fail("and it is over at once")
+
+    test.case("an Enhanced Packet Block saving nothing")
+    match pcapread.feed(a_fresh_reader(), list.concat(side, ng_packet(PcapLittleEndian, 0, [])))
+        Err(e)  => test.fail("a block of thirty-six octets: ${e.message()}")
+        Ok(fed) =>
+            test.assert(list.len(fed.events) == 4)
+            match fed.events[3]
+                PcapBodyDone(options) => test.assert(list.len(options) == 0)
+                _                     => test.fail("the block is over at once")
+
+    test.case("and a Simple Packet Block saving nothing")
+    match pcapread.feed(a_fresh_reader(), list.concat(side, ng_simple(PcapLittleEndian, 0, [])))
+        Err(e)  => test.fail("a block of sixteen octets: ${e.message()}")
+        Ok(fed) =>
+            test.assert(list.len(fed.events) == 4)
+            match fed.events[2]
+                PcapPacketStart(p) => test.assert(p.captured_length == 0)
+                _                  => test.fail("the empty packet")
+            match fed.events[3]
+                PcapBodyDone(_) => test.assert(true)
+                _               => test.fail("and it is over at once")
+            test.assert(pcapread.offset(fed.reader) == 76)
+
+@test
+fn test_what_the_reader_is_waiting_for_depends_on_the_unit_it_is_in() [io]
+    // The count is what a caller polls a socket against: a reader in
+    // the middle of a decoded block's body wants the rest of that
+    // body, and one whose body is complete wants the block's tail.  A
+    // caller that asked for the wrong one loops forever on a file
+    // that is already complete.
+    let iface = ng_interface(PcapLittleEndian, 262144, 6)
+    test.case("a body the block's own length has already fixed")
+    let partial = list.concat(ng_section(PcapLittleEndian), list.slice(iface, 0, 20))
+    match pcapread.feed(a_fresh_reader(), partial)
+        Err(_)  => test.fail("a prefix of a block is not malformed")
+        Ok(fed) =>
+            test.assert(list.len(fed.events) == 1)
+            // The block is held whole rather than streamed, so no
+            // packet body is open: this is the buffering this package
+            // does for a body it has to decode.
+            test.assert(not pcapread.body_open(fed.reader))
+            match pcapread.needs(fed.reader)
+                Some(n) => test.assert(n == 8)
+                None    => test.fail("the body is still to come")
+            match pcapread.finish(fed.reader)
+                Ok(_)  => test.fail("the stream ended inside a block")
+                Err(e) => test.assert(pcaperror.is_truncation(e))
+
+    test.case("and a tail whose trailing copy of the length is still to come")
+    let near = list.concat(ng_section(PcapLittleEndian), list.slice(iface, 0, 31))
+    match pcapread.feed(a_fresh_reader(), near)
+        Err(_)  => test.fail("a prefix of a block is not malformed")
+        Ok(fed) =>
+            match pcapread.needs(fed.reader)
+                Some(n) => test.assert(n == 1)
+                None    => test.fail("the trailing copy of the length")
+            match pcapread.finish(fed.reader)
+                Ok(_)  => test.fail("the stream ended inside a block")
+                Err(e) => test.assert(pcaperror.is_truncation(e))
+
+@test
+fn test_an_interface_question_about_an_interface_that_is_not_there_is_none() [io]
+    // Identifiers are per-section and start at zero, so a question
+    // about interface 5 of a section with one interface has no answer
+    // — and `None` is that answer, not the first interface's fields.
+    test.case("a classic file has one interface, and it is numbered zero")
+    match pcapread.feed(a_fresh_reader(), classic_header())
+        Err(e)  => test.fail("a file header: ${e.message()}")
+        Ok(fed) =>
+            match pcapread.link_type(fed.reader, 0)
+                Some(l) => test.assert(l == PcapLinkEthernet)
+                None    => test.fail("the header states the link type")
+            match pcapread.link_type(fed.reader, 1)
+                Some(_) => test.fail("a classic file has no second interface")
+                None    => test.assert(true)
+            match pcapread.resolution(fed.reader, 1)
+                Some(_) => test.fail("nor a second resolution")
+                None    => test.assert(true)
+            match pcapread.snap_length(fed.reader, 1)
+                Some(_) => test.fail("nor a second snapshot length")
+                None    => test.assert(true)
+            test.assert(pcapread.time_offset(fed.reader, 1) == 0)
+
+    test.case("and a pcapng section answers only for the interfaces it described")
+    let side = list.concat(ng_section(PcapLittleEndian),
+                           ng_interface(PcapLittleEndian, 262144, 6))
+    match pcapread.feed(a_fresh_reader(), side)
+        Err(e)  => test.fail("a section and an interface: ${e.message()}")
+        Ok(fed) =>
+            match pcapread.link_type(fed.reader, 0)
+                Some(l) => test.assert(l == PcapLinkEthernet)
+                None    => test.fail("the interface states the link type")
+            match pcapread.link_type(fed.reader, 5)
+                Some(_) => test.fail("this section described one interface")
+                None    => test.assert(true)
+            match pcapread.resolution(fed.reader, 5)
+                Some(_) => test.fail("and one resolution")
+                None    => test.assert(true)
+            match pcapread.snap_length(fed.reader, 5)
+                Some(_) => test.fail("and one snapshot length")
+                None    => test.assert(true)
+            test.assert(pcapread.time_offset(fed.reader, 5) == 0)

@@ -1,8 +1,6 @@
 // pcapngblock.nv — the pcapng block, and the three blocks that carry
 // something other than a packet.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // EVERY BLOCK HAS THE SAME FRAME
 //
 // A pcapng block is a 32-bit type, a 32-bit total length, a body,
@@ -37,6 +35,12 @@
 // boundary reports the wrong link type for every packet after it, and
 // the packets still decode — into whatever the wrong link type says
 // they are.
+
+use pcapbyte
+use pcaperror
+use pcaplink
+use pcapngopt
+use pcapts
 
 // What kind of block this is.
 //
@@ -273,10 +277,168 @@ pub struct PcapngCustom
     // the new one.  False for the 0x40000BAD form, which exists for
     // content a rewriter would be wrong to carry over.
     copiable: Bool
-    // How many octets of private data follow.
+    // How many octets of private data follow, INCLUDING the padding
+    // the block wrote to reach the next 32-bit boundary: nothing in
+    // the block tells the two apart.
     data_length: Int
     // Where those octets begin in the stream.
     data_at: Int
+
+// 0x1A2B3C4D, the Byte-Order Magic, as a number.
+fn byte_order_magic() -> Int
+    439041101
+
+// The order a section's Byte-Order Magic established, or `None` when
+// the four octets are not that number either way round.
+//
+// The one read in the format that cannot be done IN a byte order,
+// because it is the read that establishes one.
+fn order_of_magic(body: [u8]) -> ?PcapByteOrder
+    if list.len(body) < 4
+        // cov: skip — the one caller refuses a body shorter than sixteen octets before it asks
+        return None
+    if (pcapbyte.read_u32(body, 0, PcapBigEndian) ?? 0) == byte_order_magic()
+        return Some(PcapBigEndian)
+    if (pcapbyte.read_u32(body, 0, PcapLittleEndian) ?? 0) == byte_order_magic()
+        return Some(PcapLittleEndian)
+    None
+
+// The section length as the field means it: -1 is a writer that did
+// not know, which is every writer still writing.
+fn known_length(declared: Int) -> ?Int
+    if declared < 0
+        return None
+    Some(declared)
+
+// The option limit `parse_section` uses, there being no place in its
+// signature for a caller's: the same 1024 that
+// `pcapread.default_limits` gives.  A reader checks the section it
+// parsed against its OWN limit again, so an embedded caller's 32 is
+// still enforced.
+fn option_limit_default() -> Int
+    1024
+
+// ── The Interface Description Block's options ───────────────────────
+
+// The text of one of an interface's text options, or `""` when the
+// block did not carry it.
+fn idb_text(options: [PcapngOption], n: PcapngOptionName) -> Str
+    match pcapngopt.named(options, PcapngInterfaceDescription, n)
+        Some(o) => pcapngopt.text_of(o)
+        None    => ""
+
+// The octet one of an interface's one-octet options carries, or
+// `None` when the block did not carry it or carried a longer value.
+fn idb_octet(options: [PcapngOption], n: PcapngOptionName) -> ?Int
+    match pcapngopt.named(options, PcapngInterfaceDescription, n)
+        Some(o) => pcapngopt.octet_of(o)
+        None    => None
+
+// `if_tsoffset`'s value as the seconds it adds: zero for a value that
+// is not the eight octets the specification gives it.
+//
+// The read is the SIGNED one.  An offset is a number of seconds east
+// or west of Greenwich, and the files that carry one carry large
+// ones, so a read that refused the sign would silently drop the
+// offset of every capture made west of it.
+fn offset_value(o: PcapngOption, ord: PcapByteOrder) -> Int
+    if list.len(o.value) != 8
+        return 0
+    pcapbyte.read_i64(o.value, 0, ord) ?? 0
+
+// The interface's `if_tsoffset`, or zero when the block did not carry
+// one.
+fn idb_offset(options: [PcapngOption], ord: PcapByteOrder) -> Int
+    match pcapngopt.named(options, PcapngInterfaceDescription, PcapngIfTsOffset)
+        Some(o) => offset_value(o, ord)
+        None    => 0
+
+// The interface's resolution from `if_tsresol` alone: microseconds
+// when the block did not carry one, and microseconds as well when it
+// carried one this package cannot read.
+//
+// A constructor has no byte order and no way to refuse, so it cannot
+// report a bad octet; `parse_interface` is the strict reading, and it
+// is the one a file goes through.
+fn idb_resolution(options: [PcapngOption]) -> PcapResolution
+    match idb_octet(options, PcapngIfTsResol)
+        Some(octet) =>
+            match pcapts.resolution_of_tsresol(octet)
+                Ok(r)  => r
+                Err(_) => pcapts.micros()
+        None        => pcapts.micros()
+
+// The interface a set of options describes, once the caller has
+// settled the two fields an option cannot settle alone: the offset,
+// which needs the section's byte order, and the resolution, which
+// needs the strict reading `parse_interface` applies.
+fn interface_of(id: Int, link_type: PcapLinkType, snap_length: Int, options: [PcapngOption],
+                resolution: PcapResolution, offset_seconds: Int) -> PcapngInterface
+    PcapngInterface {
+        id: id,
+        link_type: link_type,
+        snap_length: snap_length,
+        resolution: resolution,
+        name: idb_text(options, PcapngIfName),
+        description: idb_text(options, PcapngIfDescription),
+        offset_seconds: offset_seconds,
+        fcs_length: idb_octet(options, PcapngIfFcsLen),
+        options: options }
+
+// ── The Name Resolution Block's records ─────────────────────────────
+
+// `piece` as UTF-8 text.
+fn text_between(piece: [u8], lo: Int, hi: Int) -> Str
+    var out = ""
+    for i in lo..hi
+        out = out + str.from_byte(piece[i] as Int)
+    out
+
+// The names a record's text holds, with the NUL separators gone.  A
+// trailing separator does not make an empty name.
+fn split_names(v: [u8]) -> [Str]
+    var out: [Str] = []
+    var start = 0
+    let n = list.len(v)
+    for i in 0..n
+        if (v[i] as Int) == 0
+            if i > start
+                list.push(out, text_between(v, start, i))
+            start = i + 1
+    if n > start
+        list.push(out, text_between(v, start, n))
+    out
+
+// The address octets of a record of one of the two address types: the
+// four of an IPv4 record or the sixteen of an IPv6 one.
+fn address_size(is_v4: Bool) -> Int
+    if is_v4
+        return 4
+    16
+
+// The record a block wrote.
+//
+// An IPv4 and an IPv6 record spell their names as NUL-separated text
+// after the address.  A record type this package has never seen keeps
+// its value whole in `address` — the only field here that can hold
+// octets a rewriter would otherwise lose.
+fn record_of(record_type: Int, value: [u8], is_v4: Bool, is_v6: Bool) -> PcapngNameRecord
+    // The `else` is load-bearing: a tail `if` with no `else` is a
+    // STATEMENT in this language, and the expression after it becomes
+    // the answer — so the address record's names and the short address
+    // would both be silently dropped.  See the filing
+    // `language/a-tail-if-without-else-discards-its-branch-value`.
+    if is_v4 or is_v6
+        let size = address_size(is_v4)
+        PcapngNameRecord {
+            record_type: record_type,
+            address: list.slice(value, 0, size),
+            names: split_names(list.slice(value, size, list.len(value))) }
+    else
+        PcapngNameRecord {
+            record_type: record_type,
+            address: value,
+            names: [] }
 
 // The 32-bit type a block kind is written as.
 //
@@ -287,7 +449,17 @@ pub struct PcapngCustom
 //     println("${pcapngblock.block_code(PcapngSectionHeader)}")   // 168627466
 // ```
 pub fn block_code(k: PcapngBlockType) -> Int
-    todo("pcapfile-nv.pcapngblock.block_code")
+    match k
+        PcapngSectionHeader        => 168627466
+        PcapngInterfaceDescription => 1
+        PcapngObsoletePacket       => 2
+        PcapngSimplePacket         => 3
+        PcapngNameResolution       => 4
+        PcapngInterfaceStatistics  => 5
+        PcapngEnhancedPacket       => 6
+        PcapngCustom(true)         => 2989
+        PcapngCustom(false)        => 1073744813
+        PcapngBlockOther(code)     => code
 
 // The block kind a 32-bit type denotes.
 //
@@ -303,7 +475,17 @@ pub fn block_code(k: PcapngBlockType) -> Int
 //         _                    => println("something else")
 // ```
 pub fn block_type(code: Int) -> PcapngBlockType
-    todo("pcapfile-nv.pcapngblock.block_type")
+    match code
+        168627466  => PcapngSectionHeader
+        1          => PcapngInterfaceDescription
+        2          => PcapngObsoletePacket
+        3          => PcapngSimplePacket
+        4          => PcapngNameResolution
+        5          => PcapngInterfaceStatistics
+        6          => PcapngEnhancedPacket
+        2989       => PcapngCustom(true)
+        1073744813 => PcapngCustom(false)
+        _          => PcapngBlockOther(code)
 
 // The specification's name for a block kind: `"SHB"`, `"IDB"`,
 // `"EPB"`, and so on.
@@ -315,7 +497,16 @@ pub fn block_type(code: Int) -> PcapngBlockType
 //     println(pcapngblock.block_name(PcapngInterfaceStatistics))  // ISB
 // ```
 pub fn block_name(k: PcapngBlockType) -> Str
-    todo("pcapfile-nv.pcapngblock.block_name")
+    match k
+        PcapngSectionHeader        => "SHB"
+        PcapngInterfaceDescription => "IDB"
+        PcapngObsoletePacket       => "PB"
+        PcapngSimplePacket         => "SPB"
+        PcapngNameResolution       => "NRB"
+        PcapngInterfaceStatistics  => "ISB"
+        PcapngEnhancedPacket       => "EPB"
+        PcapngCustom(_)            => "CB"
+        PcapngBlockOther(_)        => "unknown"
 
 // Block framing.
 //
@@ -326,7 +517,7 @@ pub fn block_name(k: PcapngBlockType) -> Str
 //     println("${pcapngblock.block(PcapngSimplePacket, 128, 24).total_length}")
 // ```
 pub fn block(kind: PcapngBlockType, total_length: Int, at: Int) -> PcapngBlock
-    todo("pcapfile-nv.pcapngblock.block")
+    PcapngBlock { kind: kind, total_length: total_length, at: at }
 
 // Whether this kind of block carries captured packet octets.
 //
@@ -342,7 +533,11 @@ pub fn block(kind: PcapngBlockType, total_length: Int, at: Int) -> PcapngBlock
 //     println("${pcapngblock.carries_packet(PcapngNameResolution)}")
 // ```
 pub fn carries_packet(k: PcapngBlockType) -> Bool
-    todo("pcapfile-nv.pcapngblock.carries_packet")
+    match k
+        PcapngEnhancedPacket => true
+        PcapngSimplePacket   => true
+        PcapngObsoletePacket => true
+        _                    => false
 
 // Whether this package decodes the block, rather than naming it and
 // stepping over it.
@@ -360,7 +555,10 @@ pub fn carries_packet(k: PcapngBlockType) -> Bool
 //     println("${pcapngblock.is_decoded(PcapngObsoletePacket)}")   // false
 // ```
 pub fn is_decoded(k: PcapngBlockType) -> Bool
-    todo("pcapfile-nv.pcapngblock.is_decoded")
+    match k
+        PcapngObsoletePacket => false
+        PcapngBlockOther(_)  => false
+        _                    => true
 
 // A section.
 //
@@ -376,7 +574,13 @@ pub fn is_decoded(k: PcapngBlockType) -> Bool
 // ```
 pub fn section(order: PcapByteOrder, version_major: Int, version_minor: Int, length: ?Int,
                options: [PcapngOption], at: Int) -> PcapngSection
-    todo("pcapfile-nv.pcapngblock.section")
+    PcapngSection {
+        order: order,
+        version_major: version_major,
+        version_minor: version_minor,
+        length: length,
+        options: options,
+        at: at }
 
 // A section read out of a Section Header Block's body.
 //
@@ -397,7 +601,30 @@ pub fn section(order: PcapByteOrder, version_major: Int, version_minor: Int, len
 //         Err(e) => println(e.message())
 // ```
 pub fn parse_section(body: [u8], at: Int) -> Result<PcapngSection, PcapError>
-    todo("pcapfile-nv.pcapngblock.parse_section")
+    if list.len(body) < 16
+        return Err(PcapTruncated(at, 16, list.len(body)))
+    match order_of_magic(body)
+        None      => Err(PcapBadByteOrderMagic(at, pcapbyte.read_u32(body, 0, PcapBigEndian) ?? 0))
+        Some(ord) => section_of(body, ord, at)
+
+// A section read in the order its own Byte-Order Magic established.
+fn section_of(body: [u8], ord: PcapByteOrder, at: Int) -> Result<PcapngSection, PcapError>
+    let major = pcapbyte.read_u16(body, 4, ord) ?? 1
+    let minor = pcapbyte.read_u16(body, 6, ord) ?? 0
+    if major != 1
+        return Err(PcapBadVersion(at, major, minor))
+    let declared = pcapbyte.read_i64(body, 8, ord) ?? 0 - 1
+    match pcapngopt.parse_options(list.slice(body, 16, list.len(body)), ord,
+                                  option_limit_default(), at + 16)
+        Err(e)      => Err(e)
+        Ok(options) =>
+            Ok(PcapngSection {
+                order: ord,
+                version_major: major,
+                version_minor: minor,
+                length: known_length(declared),
+                options: options,
+                at: at })
 
 // The section length, or `None` for the -1 that means the writer did
 // not know.
@@ -418,16 +645,21 @@ pub fn parse_section(body: [u8], at: Int) -> Result<PcapngSection, PcapError>
 //         None    => println("unknown, which is the common case")
 // ```
 pub fn section_length(s: PcapngSection) -> ?Int
-    todo("pcapfile-nv.pcapngblock.section_length")
+    s.length
 
 // An interface, with the specification's defaults filled in from the
 // options.
 //
 // `resolution` comes from `if_tsresol` and is microseconds when the
-// option is absent; `offset_seconds` comes from `if_tsoffset` and is
-// zero; `name` and `description` come from `if_name` and
+// option is absent; `name` and `description` come from `if_name` and
 // `if_description` and are `""`; `fcs_length` comes from `if_fcslen`
 // and is `None`.
+//
+// `offset_seconds` is ZERO here, whatever the options hold.  An
+// `if_tsoffset` is a 64-bit value and this builder has no byte order
+// to read it in, so the option stays in `options` unread;
+// `parse_interface`, which does have the order, is the call that
+// fills it.
 //
 // ```novo
 // use pcapngblock
@@ -440,7 +672,7 @@ pub fn section_length(s: PcapngSection) -> ?Int
 // ```
 pub fn interface(id: Int, link_type: PcapLinkType, snap_length: Int,
                  options: [PcapngOption]) -> PcapngInterface
-    todo("pcapfile-nv.pcapngblock.interface")
+    interface_of(id, link_type, snap_length, options, idb_resolution(options), 0)
 
 // An interface read out of an Interface Description Block's body.
 //
@@ -461,7 +693,22 @@ pub fn interface(id: Int, link_type: PcapLinkType, snap_length: Int,
 // ```
 pub fn parse_interface(body: [u8], ord: PcapByteOrder, id: Int, option_limit: Int,
                        at: Int) -> Result<PcapngInterface, PcapError>
-    todo("pcapfile-nv.pcapngblock.parse_interface")
+    if list.len(body) < 8
+        return Err(PcapTruncated(at, 8, list.len(body)))
+    let link = pcaplink.link_type(pcapbyte.read_u16(body, 0, ord) ?? 0)
+    let snap = pcapbyte.read_u32(body, 4, ord) ?? 0
+    match pcapngopt.parse_options(list.slice(body, 8, list.len(body)), ord, option_limit, at + 8)
+        Err(e)      => Err(e)
+        Ok(options) =>
+            match idb_octet(options, PcapngIfTsResol)
+                Some(octet) =>
+                    match pcapts.resolution_of_tsresol(octet)
+                        Ok(r)  =>
+                            Ok(interface_of(id, link, snap, options, r, idb_offset(options, ord)))
+                        Err(_) => Err(PcapBadResolution(at, octet))
+                None        =>
+                    Ok(interface_of(id, link, snap, options, pcapts.micros(),
+                                    idb_offset(options, ord)))
 
 // A name resolution record.
 //
@@ -473,7 +720,7 @@ pub fn parse_interface(body: [u8], ord: PcapByteOrder, id: Int, option_limit: In
 //     println("${r.record_type}")                     // 2
 // ```
 pub fn name_record(record_type: Int, address: [u8], names: [Str]) -> PcapngNameRecord
-    todo("pcapfile-nv.pcapngblock.name_record")
+    PcapngNameRecord { record_type: record_type, address: address, names: names }
 
 // A name resolution block's contents.
 //
@@ -484,7 +731,7 @@ pub fn name_record(record_type: Int, address: [u8], names: [Str]) -> PcapngNameR
 //     println("${list.len(pcapngblock.name_resolution([], []).options)}")
 // ```
 pub fn name_resolution(records: [PcapngNameRecord], options: [PcapngOption]) -> PcapngNameResolution
-    todo("pcapfile-nv.pcapngblock.name_resolution")
+    PcapngNameResolution { records: records, options: options }
 
 // A Name Resolution Block read out of its body.
 //
@@ -504,7 +751,38 @@ pub fn name_resolution(records: [PcapngNameRecord], options: [PcapngOption]) -> 
 // ```
 pub fn parse_name_resolution(body: [u8], ord: PcapByteOrder, option_limit: Int,
                              at: Int) -> Result<PcapngNameResolution, PcapError>
-    todo("pcapfile-nv.pcapngblock.parse_name_resolution")
+    var records: [PcapngNameRecord] = []
+    let n = list.len(body)
+    var i = 0
+    var options_at = n
+    var ended = false
+    while i + 4 <= n and not ended
+        let record_type = pcapbyte.read_u16(body, i, ord) ?? 0
+        let length = pcapbyte.read_u16(body, i + 2, ord) ?? 0
+        if record_type == 0
+            options_at = i + 4
+            ended = true
+        else
+            if i + 4 + length > n
+                return Err(PcapBadNameRecord(at + i, record_type, length))
+            let is_v4 = record_type == 1
+            let is_v6 = record_type == 2
+            // The value is the address and then the names, so it is
+            // the ADDRESS that has a width and the value that is at
+            // least that wide.  A record whose value is too short to
+            // hold an address has no address to keep, and its names
+            // would be read out of the address octets.
+            if is_v4 and length < 4
+                return Err(PcapBadNameRecord(at + i, record_type, length))
+            if is_v6 and length < 16
+                return Err(PcapBadNameRecord(at + i, record_type, length))
+            list.push(records, record_of(record_type, list.slice(body, i + 4, i + 4 + length),
+                                         is_v4, is_v6))
+            i = i + 4 + length + pcapngopt.padding_for(length)
+    match pcapngopt.parse_options(list.slice(body, options_at, n), ord, option_limit,
+                                  at + options_at)
+        Err(e)      => Err(e)
+        Ok(options) => Ok(PcapngNameResolution { records: records, options: options })
 
 // Interface statistics.
 //
@@ -516,7 +794,7 @@ pub fn parse_name_resolution(body: [u8], ord: PcapByteOrder, option_limit: Int,
 //     println("${pcapngblock.statistics(1, pcapts.timestamp(0), []).interface_id}")
 // ```
 pub fn statistics(interface_id: Int, t: PcapTimestamp, options: [PcapngOption]) -> PcapngStatistics
-    todo("pcapfile-nv.pcapngblock.statistics")
+    PcapngStatistics { interface_id: interface_id, timestamp: t, options: options }
 
 // An Interface Statistics Block read out of its body.
 //
@@ -531,7 +809,18 @@ pub fn statistics(interface_id: Int, t: PcapTimestamp, options: [PcapngOption]) 
 // ```
 pub fn parse_statistics(body: [u8], ord: PcapByteOrder, option_limit: Int,
                         at: Int) -> Result<PcapngStatistics, PcapError>
-    todo("pcapfile-nv.pcapngblock.parse_statistics")
+    if list.len(body) < 12
+        return Err(PcapTruncated(at, 12, list.len(body)))
+    let interface_id = pcapbyte.read_u32(body, 0, ord) ?? 0
+    let high = pcapbyte.read_u32(body, 4, ord) ?? 0
+    let low = pcapbyte.read_u32(body, 8, ord) ?? 0
+    match pcapngopt.parse_options(list.slice(body, 12, list.len(body)), ord, option_limit, at + 12)
+        Err(e)      => Err(e)
+        Ok(options) =>
+            Ok(PcapngStatistics {
+                interface_id: interface_id,
+                timestamp: pcapts.from_halves(high, low),
+                options: options })
 
 // How many packets the interface received over this stretch, from
 // `isb_ifrecv`, or `None` when the block did not say.
@@ -548,7 +837,9 @@ pub fn parse_statistics(body: [u8], ord: PcapByteOrder, option_limit: Int,
 //         None    => println("the block carried no isb_ifrecv")
 // ```
 pub fn packets_received(s: PcapngStatistics, ord: PcapByteOrder) -> ?Int
-    todo("pcapfile-nv.pcapngblock.packets_received")
+    match pcapngopt.named(s.options, PcapngInterfaceStatistics, PcapngIsbIfRecv)
+        Some(o) => pcapngopt.u64_of(o, ord)
+        None    => None
 
 // How many packets the interface dropped over this stretch, from
 // `isb_ifdrop`, or `None` when the block did not say.
@@ -570,7 +861,9 @@ pub fn packets_received(s: PcapngStatistics, ord: PcapByteOrder) -> ?Int
 //         None    => println("the block carried no isb_ifdrop")
 // ```
 pub fn packets_dropped(s: PcapngStatistics, ord: PcapByteOrder) -> ?Int
-    todo("pcapfile-nv.pcapngblock.packets_dropped")
+    match pcapngopt.named(s.options, PcapngInterfaceStatistics, PcapngIsbIfDrop)
+        Some(o) => pcapngopt.u64_of(o, ord)
+        None    => None
 
 // A custom block's header.
 //
@@ -581,4 +874,8 @@ pub fn packets_dropped(s: PcapngStatistics, ord: PcapByteOrder) -> ?Int
 //     println("${pcapngblock.custom(32473, false, 0, 0).copiable}")   // false
 // ```
 pub fn custom(enterprise: Int, copiable: Bool, data_length: Int, data_at: Int) -> PcapngCustom
-    todo("pcapfile-nv.pcapngblock.custom")
+    PcapngCustom {
+        enterprise: enterprise,
+        copiable: copiable,
+        data_length: data_length,
+        data_at: data_at }

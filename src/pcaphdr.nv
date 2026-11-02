@@ -1,8 +1,6 @@
 // pcaphdr.nv — the classic pcap file header, the four magic numbers,
 // and the packet value both formats drain into.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE MAGIC NUMBER CARRIES TWO FACTS AND THEY ARE INDEPENDENT
 //
 // A classic pcap file begins with four octets, and there are exactly
@@ -46,6 +44,11 @@
 // capture holds millions of them; a reader that copied each one would
 // spend the whole of its time doing that, and packet-nv would then
 // read the copy.
+
+use pcapbyte
+use pcaperror
+use pcaplink
+use pcapts
 
 // Which of the two capture file formats a stream is.
 //
@@ -222,6 +225,47 @@ pub struct PcapFileHeader
     // was invented to remove.
     link_type: PcapLinkType
 
+// ── The magic, as a word and as octets ──────────────────────────────
+
+// The four octets as a big-endian 32-bit value, or zero where there
+// are fewer than four.
+//
+// Big-endian because the number is only ever compared against
+// constants and printed in a log; which ORDER it was read in carries
+// no meaning here, and the octets are what `magic_of` matches on.
+fn word_of(first_four: [u8]) -> Int
+    pcapbyte.read_u32(first_four, 0, PcapBigEndian) ?? 0
+
+// The magic a big-endian word denotes, or `None` for a number that is
+// not one of the four.
+fn magic_of_word(v: Int) -> ?PcapMagic
+    match v
+        2712847316 => Some(PcapMagicMicrosecond)
+        3569595041 => Some(PcapMagicMicrosecondSwapped)
+        2712812621 => Some(PcapMagicNanosecond)
+        1295823521 => Some(PcapMagicNanosecondSwapped)
+        _          => None
+
+// The 24 octets read in the order the magic at the front gives.
+fn header_from(bytes: [u8], m: PcapMagic) -> Result<PcapFileHeader, PcapError>
+    let o = magic_order(m)
+    let major = pcapbyte.read_u16(bytes, 4, o) ?? 0
+    let minor = pcapbyte.read_u16(bytes, 6, o) ?? 0
+    if major != 2
+        return Err(PcapBadVersion(0, major, minor))
+    let zone = pcapbyte.read_i32(bytes, 8, o) ?? 0
+    let figures = pcapbyte.read_u32(bytes, 12, o) ?? 0
+    let snap = pcapbyte.read_u32(bytes, 16, o) ?? 0
+    let network = pcapbyte.read_u32(bytes, 20, o) ?? 0
+    Ok(PcapFileHeader {
+        magic: m,
+        version_major: major,
+        version_minor: minor,
+        this_zone: zone,
+        sig_figs: figures,
+        snap_length: snap,
+        link_type: pcaplink.link_type(network) })
+
 // The format a stream's first octets say it is.
 //
 // `PcapFormatNg` when the first four octets are 0A 0D 0D 0A, the
@@ -245,7 +289,12 @@ pub struct PcapFileHeader
 //         Err(e) => println(e.message())
 // ```
 pub fn format_of(first_four: [u8]) -> Result<PcapFormat, PcapError>
-    todo("pcapfile-nv.pcaphdr.format_of")
+    let word = word_of(first_four)
+    if word == 168627466
+        return Ok(PcapFormatNg)
+    match magic_of_word(word)
+        Some(_) => Ok(PcapFormatClassic)
+        None    => Err(PcapBadMagic(0, word))
 
 // The format's name, for a log: `"pcap"` or `"pcapng"`.
 //
@@ -256,7 +305,9 @@ pub fn format_of(first_four: [u8]) -> Result<PcapFormat, PcapError>
 //     println(pcaphdr.format_name(PcapFormatNg))        // pcapng
 // ```
 pub fn format_name(f: PcapFormat) -> Str
-    todo("pcapfile-nv.pcaphdr.format_name")
+    match f
+        PcapFormatClassic => "pcap"
+        PcapFormatNg      => "pcapng"
 
 // The magic four octets, as they lie in the file.
 //
@@ -271,7 +322,11 @@ pub fn format_name(f: PcapFormat) -> Str
 //     println("${list.len(pcaphdr.magic_bytes(PcapMagicNanosecond))}")   // 4
 // ```
 pub fn magic_bytes(m: PcapMagic) -> [u8]
-    todo("pcapfile-nv.pcaphdr.magic_bytes")
+    match m
+        PcapMagicMicrosecond        => [0xA1 as u8, 0xB2 as u8, 0xC3 as u8, 0xD4 as u8]
+        PcapMagicMicrosecondSwapped => [0xD4 as u8, 0xC3 as u8, 0xB2 as u8, 0xA1 as u8]
+        PcapMagicNanosecond         => [0xA1 as u8, 0xB2 as u8, 0x3C as u8, 0x4D as u8]
+        PcapMagicNanosecondSwapped  => [0x4D as u8, 0x3C as u8, 0xB2 as u8, 0xA1 as u8]
 
 // The magic as a 32-bit value read big-endian: 0xA1B2C3D4,
 // 0xD4C3B2A1, 0xA1B23C4D or 0x4D3CB2A1.
@@ -286,7 +341,11 @@ pub fn magic_bytes(m: PcapMagic) -> [u8]
 //     println("${pcaphdr.magic_word(PcapMagicMicrosecond)}")   // 2712847316
 // ```
 pub fn magic_word(m: PcapMagic) -> Int
-    todo("pcapfile-nv.pcaphdr.magic_word")
+    match m
+        PcapMagicMicrosecond        => 2712847316
+        PcapMagicMicrosecondSwapped => 3569595041
+        PcapMagicNanosecond         => 2712812621
+        PcapMagicNanosecondSwapped  => 1295823521
 
 // The magic four octets denote, or `PcapBadMagic`.
 //
@@ -305,7 +364,10 @@ pub fn magic_word(m: PcapMagic) -> Int
 //         Err(e) => println(e.message())
 // ```
 pub fn magic_of(first_four: [u8]) -> Result<PcapMagic, PcapError>
-    todo("pcapfile-nv.pcaphdr.magic_of")
+    let word = word_of(first_four)
+    match magic_of_word(word)
+        Some(m) => Ok(m)
+        None    => Err(PcapBadMagic(0, word))
 
 // Which way round every other integer in the file lies.
 //
@@ -321,7 +383,11 @@ pub fn magic_of(first_four: [u8]) -> Result<PcapMagic, PcapError>
 //         pcaphdr.magic_order(PcapMagicNanosecondSwapped)))    // little-endian
 // ```
 pub fn magic_order(m: PcapMagic) -> PcapByteOrder
-    todo("pcapfile-nv.pcaphdr.magic_order")
+    match m
+        PcapMagicMicrosecond        => PcapBigEndian
+        PcapMagicMicrosecondSwapped => PcapLittleEndian
+        PcapMagicNanosecond         => PcapBigEndian
+        PcapMagicNanosecondSwapped  => PcapLittleEndian
 
 // What one tick of every timestamp in the file is.
 //
@@ -338,7 +404,11 @@ pub fn magic_order(m: PcapMagic) -> PcapByteOrder
 //         pcaphdr.magic_resolution(PcapMagicNanosecond))}")     // 1000000000
 // ```
 pub fn magic_resolution(m: PcapMagic) -> PcapResolution
-    todo("pcapfile-nv.pcaphdr.magic_resolution")
+    match m
+        PcapMagicMicrosecond        => PcapDecimalResolution(6)
+        PcapMagicMicrosecondSwapped => PcapDecimalResolution(6)
+        PcapMagicNanosecond         => PcapDecimalResolution(9)
+        PcapMagicNanosecondSwapped  => PcapDecimalResolution(9)
 
 // The magic for a byte order and a resolution, for a writer.
 //
@@ -360,7 +430,16 @@ pub fn magic_resolution(m: PcapMagic) -> PcapResolution
 //         Err(e) => println(e.message())
 // ```
 pub fn magic_for(o: PcapByteOrder, r: PcapResolution) -> Result<PcapMagic, PcapError>
-    todo("pcapfile-nv.pcaphdr.magic_for")
+    let nanosecond = r == PcapDecimalResolution(9)
+    if not nanosecond and r != PcapDecimalResolution(6)
+        return Err(PcapUnwritable(0, "a classic file header at a resolution that is neither microseconds nor nanoseconds"))
+    if nanosecond
+        if o == PcapBigEndian
+            return Ok(PcapMagicNanosecond)
+        return Ok(PcapMagicNanosecondSwapped)
+    if o == PcapBigEndian
+        return Ok(PcapMagicMicrosecond)
+    Ok(PcapMagicMicrosecondSwapped)
 
 // A classic file header, with the version 2.4 and `this_zone` and
 // `sig_figs` zero.
@@ -378,7 +457,14 @@ pub fn magic_for(o: PcapByteOrder, r: PcapResolution) -> Result<PcapMagic, PcapE
 //     println("${h.version_major}.${h.version_minor}")     // 2.4
 // ```
 pub fn file_header(m: PcapMagic, snap_length: Int, l: PcapLinkType) -> PcapFileHeader
-    todo("pcapfile-nv.pcaphdr.file_header")
+    PcapFileHeader {
+        magic: m,
+        version_major: 2,
+        version_minor: 4,
+        this_zone: 0,
+        sig_figs: 0,
+        snap_length: snap_length,
+        link_type: l }
 
 // A classic file header read out of 24 octets.
 //
@@ -396,7 +482,11 @@ pub fn file_header(m: PcapMagic, snap_length: Int, l: PcapLinkType) -> PcapFileH
 //         Err(e) => println(e.message())
 // ```
 pub fn parse_file_header(bytes: [u8]) -> Result<PcapFileHeader, PcapError>
-    todo("pcapfile-nv.pcaphdr.parse_file_header")
+    if list.len(bytes) < 24
+        return Err(PcapTruncated(0, 24, list.len(bytes)))
+    match magic_of(bytes)
+        Ok(m)  => header_from(bytes, m)
+        Err(e) => Err(e)
 
 // Which way round this file's integers lie.
 //
@@ -410,7 +500,7 @@ pub fn parse_file_header(bytes: [u8]) -> Result<PcapFileHeader, PcapError>
 //     println(pcapbyte.order_name(pcaphdr.header_order(h)))    // big-endian
 // ```
 pub fn header_order(h: PcapFileHeader) -> PcapByteOrder
-    todo("pcapfile-nv.pcaphdr.header_order")
+    magic_order(h.magic)
 
 // What one tick of this file's timestamps is.
 //
@@ -427,7 +517,7 @@ pub fn header_order(h: PcapFileHeader) -> PcapByteOrder
 //     println("${pcapts.ticks_per_second(pcaphdr.header_resolution(h))}")
 // ```
 pub fn header_resolution(h: PcapFileHeader) -> PcapResolution
-    todo("pcapfile-nv.pcaphdr.header_resolution")
+    magic_resolution(h.magic)
 
 // A span.
 //
@@ -438,7 +528,7 @@ pub fn header_resolution(h: PcapFileHeader) -> PcapResolution
 //     println("${pcaphdr.span(16, 1514, 40).length}")     // 1514
 // ```
 pub fn span(chunk_at: Int, length: Int, stream_at: Int) -> PcapSpan
-    todo("pcapfile-nv.pcaphdr.span")
+    PcapSpan { chunk_at: chunk_at, length: length, stream_at: stream_at }
 
 // One past the last octet of a span, in the chunk it points into.
 //
@@ -452,7 +542,7 @@ pub fn span(chunk_at: Int, length: Int, stream_at: Int) -> PcapSpan
 //     println("${pcaphdr.span_end(pcaphdr.span(16, 1514, 40))}")   // 1530
 // ```
 pub fn span_end(s: PcapSpan) -> Int
-    todo("pcapfile-nv.pcaphdr.span_end")
+    s.chunk_at + s.length
 
 // A packet.
 //
@@ -467,7 +557,13 @@ pub fn span_end(s: PcapSpan) -> Int
 // ```
 pub fn packet(interface_id: Int, t: PcapTimestamp, captured_length: Int, original_length: Int,
               payload_at: Int, origin: PcapPacketOrigin) -> PcapPacket
-    todo("pcapfile-nv.pcaphdr.packet")
+    PcapPacket {
+        interface_id: interface_id,
+        timestamp: t,
+        captured_length: captured_length,
+        original_length: original_length,
+        payload_at: payload_at,
+        origin: origin }
 
 // Whether the packet was cut short by the capture's snapshot length.
 //
@@ -486,7 +582,7 @@ pub fn packet(interface_id: Int, t: PcapTimestamp, captured_length: Int, origina
 //     println("${pcaphdr.is_truncated(p)}")           // true
 // ```
 pub fn is_truncated(p: PcapPacket) -> Bool
-    todo("pcapfile-nv.pcaphdr.is_truncated")
+    p.captured_length < p.original_length
 
 // Whether the packet carries an instant, rather than a zero standing
 // in for one.
@@ -506,7 +602,9 @@ pub fn is_truncated(p: PcapPacket) -> Bool
 //     println("${pcaphdr.has_timestamp(p)}")          // false
 // ```
 pub fn has_timestamp(p: PcapPacket) -> Bool
-    todo("pcapfile-nv.pcaphdr.has_timestamp")
+    match p.origin
+        PcapFromSimpleBlock => false
+        _                   => true
 
 // Whether the captured length is a fact the file stated, rather than
 // one derived from a block's total length.
@@ -526,4 +624,6 @@ pub fn has_timestamp(p: PcapPacket) -> Bool
 //     println("${pcaphdr.length_is_exact(PcapFromSimpleBlock)}")    // false
 // ```
 pub fn length_is_exact(o: PcapPacketOrigin) -> Bool
-    todo("pcapfile-nv.pcaphdr.length_is_exact")
+    match o
+        PcapFromSimpleBlock => false
+        _                   => true

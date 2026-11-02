@@ -13,12 +13,6 @@ The reference implementations are the Rust crate
 [pcap-file](https://docs.rs/pcap-file) and the Python library
 [dpkt](https://dpkt.readthedocs.io/).
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is declared
-with its full signature, but every body is a `todo()` that panics when
-called. The package is published so its design can be reviewed and
-depended on before it is implemented. Version 0.1.0 will be the first
-working release.
-
 ## What a capture file is
 
 A capture file is a header followed by packets. Each packet carries the
@@ -148,10 +142,7 @@ fn describe(r: PcapReader) [io]
         Some(res) => println("${pcapts.ticks_per_second(res)} ticks per second")
 ```
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test`
-fails on purpose: every test reaches a
-`not implemented: pcapfile-nv.<module>.<function>` panic. The tests are
-the specification the implementation will have to satisfy.
+Build and test with `novo pkg build` and `novo test`.
 
 ## What the package contains
 
@@ -317,12 +308,13 @@ time.
 ## Tests
 
 ```bash
-novo test tests/pcaphdr_tests.nv     # the magic numbers, the header, the packet
-novo test tests/pcapts_tests.nv      # the resolutions and the timestamps
-novo test tests/pcapng_tests.nv      # the blocks, the section, the options
-novo test tests/pcapread_tests.nv    # the reader
-novo test tests/pcapwrite_tests.nv   # the writer
-novo test tests/pcapcover_tests.nv   # every public function is reached
+novo test tests/pcaphdr_tests.nv             # the magic numbers, the header, the packet
+novo test tests/pcapts_tests.nv              # the resolutions and the timestamps
+novo test tests/pcapng_tests.nv              # the blocks, the section, the options
+novo test tests/pcapread_tests.nv            # the reader
+novo test tests/pcapwrite_tests.nv           # the writer
+novo test tests/pcapcover_tests.nv           # every public function is reached
+novo test tests/pcapfile_edge_tests.nv       # the chunks, the second order, the round trip
 ```
 
 The normative sources are the pcapng specification for the blocks, the
@@ -339,56 +331,12 @@ occupies eight, that a Simple Packet Block carries no timestamp, that a
 Simple Packet Block cannot record a truncation, and that a
 LINKTYPE_NULL frame's address family is in the file's byte order.
 
-The tests compile today and fail at run, each on the
-`not implemented: pcapfile-nv.<module>.<function>` panic that is its
-body. That is the expected state of an interface release. They turn
-green one at a time as bodies land.
-
-## Implementation status
-
-| Item | Implemented |
-| --- | --- |
-| `PcapError`, `PcapByteOrder`, `PcapLinkType`, `PcapResolution`, `PcapTimestamp`, `PcapUnixTime` | the types are declared |
-| `PcapFormat`, `PcapMagic`, `PcapSpan`, `PcapPacket`, `PcapPacketOrigin`, `PcapFileHeader` | the types are declared |
-| `PcapngOption`, `PcapngOptionName`, `PcapngBlockType`, `PcapngBlock`, `PcapngSection`, `PcapngInterface` | the types are declared |
-| `PcapngNameRecord`, `PcapngNameResolution`, `PcapngStatistics`, `PcapngCustom` | the types are declared |
-| `PcapLimits`, `PcapEvent`, `PcapFed`, `PcapReader`, `PcapOutPacket` | the types are declared |
-| `pcaperror.at`, `.code`, `.is_truncation`, `.is_caller_fault`, `PcapError.message` | no |
-| `pcapbyte.order_name`, `.opposite` | no |
-| `pcapbyte.read_u16`, `.read_u32`, `.read_i32`, `.read_u64`, `.read_i64` | no |
-| `pcapbyte.write_u16`, `.write_u32`, `.write_i32`, `.write_i64` | no |
-| `pcaplink.link_type`, `.link_code`, `.link_name`, `.is_named` | no |
-| `pcaplink.fixed_header_length`, `.family_is_in_file_order` | no |
-| `pcapts.micros`, `.nanos`, `.resolution_of_tsresol`, `.tsresol_octet` | no |
-| `pcapts.ticks_per_second`, `.is_finer_than_nanosecond` | no |
-| `pcapts.timestamp`, `.ticks`, `.from_halves`, `.high_half`, `.low_half` | no |
-| `pcapts.unix_time`, `.to_unix`, `.from_unix`, `.is_exact` | no |
-| `pcapts.from_classic`, `.classic_seconds`, `.classic_fraction` | no |
-| `pcaphdr.format_of`, `.format_name`, `.magic_bytes`, `.magic_word`, `.magic_of` | no |
-| `pcaphdr.magic_order`, `.magic_resolution`, `.magic_for` | no |
-| `pcaphdr.file_header`, `.parse_file_header`, `.header_order`, `.header_resolution` | no |
-| `pcaphdr.span`, `.span_end`, `.packet`, `.is_truncated`, `.has_timestamp`, `.length_is_exact` | no |
-| `pcapngopt.option`, `.comment`, `.end_of_options`, `.parse_options` | no |
-| `pcapngopt.option_name`, `.option_code`, `.option_label`, `.named`, `.all` | no |
-| `pcapngopt.text_of`, `.octet_of`, `.u32_of`, `.u64_of` | no |
-| `pcapngopt.padded_length`, `.padding_for` | no |
-| `pcapngblock.block_code`, `.block_type`, `.block_name`, `.block` | no |
-| `pcapngblock.carries_packet`, `.is_decoded` | no |
-| `pcapngblock.section`, `.parse_section`, `.section_length` | no |
-| `pcapngblock.interface`, `.parse_interface` | no |
-| `pcapngblock.name_record`, `.name_resolution`, `.parse_name_resolution` | no |
-| `pcapngblock.statistics`, `.parse_statistics`, `.packets_received`, `.packets_dropped` | no |
-| `pcapngblock.custom` | no |
-| `pcapread.default_limits`, `.embedded_limits`, `.reader` | no |
-| `pcapread.feed`, `.finish` | no |
-| `pcapread.format`, `.order`, `.offset`, `.pending_len`, `.needs`, `.body_open` | no |
-| `pcapread.interfaces`, `.interface_of`, `.link_type`, `.resolution` | no |
-| `pcapread.time_offset`, `.snap_length` | no |
-| `pcapwrite.out_packet`, `.whole_packet`, `.padding`, `.options`, `.block` | no |
-| `pcapwrite.classic_header`, `.classic_record`, `.classic_file` | no |
-| `pcapwrite.section_header`, `.interface_description` | no |
-| `pcapwrite.enhanced_packet`, `.simple_packet` | no |
-| `pcapwrite.name_resolution`, `.interface_statistics`, `.custom_block`, `.ng_file` | no |
+The edge suite is the seventh. It asserts the two things the six above
+name but do not build — a packet whose octets straddle two chunks
+resumes as a span into the second, and a second section may state the
+other byte order — and it feeds every capture the writer here writes
+back through the reader here, so that the two halves of the package
+agree with each other and not only with their own suites.
 
 ## Licence
 

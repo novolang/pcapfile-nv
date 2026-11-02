@@ -5,6 +5,154 @@ All notable changes to pcapfile-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.0 — 2026-10-11
+
+**The bodies.**  The interface published as 0.0.1 is implemented, and
+the package reads and writes both capture formats.  `novo pkg build`
+checks nine modules with no warning; the seven suites run 85 tests
+green and no run prints a leak line; every doc example compiles and
+runs (150 of them in `src/`, plus the README's one); and the merged
+per-line measurement of `src/` is 99% of 1219 instrumented lines, the
+eleven a correct run cannot reach excused by `// cov: skip — <why>`
+markers.
+
+### Added
+
+- `pcapbyte` — the reads and writes, each taking the `PcapByteOrder`
+  that came from the file.  `read_u16` and `read_u32` answer an
+  unsigned `Int`; `read_u64` answers `None` for a value a signed `Int`
+  cannot hold, which is the `0xFFFFFFFFFFFFFFFF` an unknown section
+  length is written as, and `read_i64` is the read that gets that value
+  back signed.
+- `pcaperror` — all sixteen refusals built in one place, so the code
+  and the sentence cannot drift apart, each carrying the offset it
+  happened at; `is_truncation` and `is_caller_fault` as the two
+  questions a program asks of one.
+- `pcaplink` — the six numbered link types with their names,
+  `fixed_header_length` (4, 14, 0, 16 and 20 octets, `None` for a type
+  this package does not know), and `family_is_in_file_order`, true only
+  for a LINKTYPE_NULL frame.
+- `pcapts` — the decimal and binary resolutions with the conversions
+  between a tick count and a Unix instant; `resolution_of_tsresol`
+  refuses an exponent a 64-bit tick count cannot address rather than
+  clamping it, and `to_unix` truncates rather than rounding, so a
+  rewritten capture stays in order.
+- `pcaphdr` — the four magic numbers matched as they lie, with the
+  order and the resolution as two independent answers; the 24-octet
+  classic file header both ways; and `PcapSpan`/`PcapPacket` with the
+  two coordinates and the two facts a Simple Packet Block does not
+  know.
+- `pcapngopt` — the option frame, `parse_options` with its per-record
+  padding, the code tables per block kind, and the four typed readers
+  that answer `None` rather than a plausible number for the wrong
+  shape.
+- `pcapngblock` — the block frame with `block_type`/`block_code` as
+  inverses, `parse_section` (length `-1` as `None`, major must be 1),
+  `parse_interface` with the specification's defaults filled in,
+  `parse_name_resolution` (records run to a type-0 record, each one
+  padded), `parse_statistics`, and the custom block whose data length
+  is its total minus the framing.
+- `pcapread` — the reader: a three-state step machine (before the
+  format is known, a classic record, a pcapng block) over a work struct
+  that holds the caller's limits, the interfaces and the per-section
+  byte order.  `feed` drains every event the chunk completed, the
+  payload spans index that chunk and nothing is copied, and `finish`
+  tells a stream that ended between blocks from one that ended inside
+  one.
+- `pcapwrite` — the writer: `PcapOutPacket` with no captured length to
+  state wrongly, `block` as the one place the trailing length copy is
+  written, `classic_*` and `ng_*` both whole-file and one-packet-at-a-
+  time, `enhanced_packet` refusing a negative tick count and an
+  original length below the captured one.
+- `tests/pcapfile_edge_tests.nv` — the seventh suite, 31 cases.  It
+  pins what the six oracle suites name but do not build: **a packet
+  whose octets straddle two chunks resumes as a span into the second
+  chunk**, and **a second Section Header Block may state the other byte
+  order**, with `pcapread.order` following it and the first section's
+  decode untouched by it.  It also feeds every capture the writer here
+  writes back through the reader here, so the two halves of the package
+  are held to each other and not only to their own suites, and it walks
+  every refusal table, the offset each refusal carries, the skipped
+  kinds, and the writer's own refusals.
+
+### Changed
+
+- **The six oracle suites have exactly the release stamp deleted** —
+  the sentence "They COMPILE today and they FAIL at run with `not
+  implemented`." from the head of each.  Not one assertion was touched,
+  and no other sentence in them was edited; the rest of each file is
+  byte-identical to the interface release.
+- **Every module gained the `use` lines it needs** — the interface
+  release shipped with none, and each file named its siblings' types
+  from the whole unit.  `src/pcapngopt.nv` is the one module that
+  cannot carry its import: `pcapngblock` imports it and names
+  `PcapngBlockType` back, so the `use` closes a cycle the package build
+  refuses.  The module carries a comment saying so, naming
+  `language/a-package-module-resolves-a-sibling-s-name-that-it-cannot-import`.
+- **Three spellings exist because of a filed compiler or test-runner
+  defect, each with the filing named at the site:**
+  - `PcapWork.at` is a field of the work struct, not a `var at: Int`
+    parameter threaded through the helpers, because a scalar `var`
+    parameter's writes stay in the callee —
+    `language/a-scalar-var-parameter-does-not-write-back-to-its-caller`.
+  - `pcapngblock.record_of`'s `if` carries an `else`, because a tail
+    `if` with no `else` drops its branch's value and the expression
+    after it becomes the answer —
+    `language/a-tail-if-without-else-discards-its-branch-value`.
+  - The edge suite is `tests/pcapfile_edge_tests.nv`, with underscores
+    in the stem, because `novo test` on a hyphenated stem inside a
+    package synthesizes a runner holding `use pcapfile-nv_edge_tests`,
+    which is a parse error —
+    `testing-quality/novo-test-in-a-package-synthesizes-a-runner-that-cannot-parse-a-hyphenated-test-stem`.
+- **`novo fmt` was run once over every file this release wrote** (`src/`
+  and the edge suite), and the six oracle suites were left alone, so
+  that the diff against the release stays the stamp deletion and
+  nothing else.  No lint rewrite was needed: `novo.lint` over the MCP
+  answers `count 0` for all sixteen files, there is no `== false` in
+  the package, and no compiler run printed a `W####` line.
+
+### Known
+
+- **`pcapts.ticks_per_second` panics for the finest resolution pcapng
+  allows.**  A binary `if_tsresol` of exponent 63 (octet `0xBF`) is
+  accepted — `resolution_of_tsresol`'s own doc refuses "above
+  sixty-three" — and `ticks_per_second` then multiplies past
+  `Int.max`: `novo run` reports `panic: integer overflow in '*' at
+  ./src/pcapts.nv:115:12`.  `whole_seconds` guards exponent 63 with a
+  shift, so `to_unix` works on such a file, and
+  `is_finer_than_nanosecond` is true; only the ticks-per-second number
+  itself has no `Int` to hold it.
+- **`pcapngblock.interface` leaves `offset_seconds` zero whatever the
+  options hold.**  An `if_tsoffset` is a 64-bit value and that builder
+  has no byte order to read it in; `parse_interface`, which does, fills
+  it.  The doc comment now says so.
+- **More interfaces than `PcapLimits.max_interfaces` are refused as
+  `PcapTooManyOptions`**, the code whose name is about options.  The
+  interface table has no refusal code of its own, and the offset and
+  the limit in the refusal are correct.
+- **`pcapts.nanos_of_ticks` can be one nanosecond low above binary
+  exponent 30**, because the division is done in two steps to keep the
+  product inside an `Int`; `to_unix` inherits it.  The private
+  function's comment states the bound.
+- **`PcapngCustom.data_length` counts the padding** the block wrote to
+  reach the next 32-bit boundary, because nothing in the block tells
+  the data from the padding.  The field's doc says so, and the reader's
+  comment says why.
+- **Eleven lines under `src/` are excused from the coverage
+  measurement**, each an arm or a guard its single caller has already
+  made unreachable, with that reason beside the marker.  Ten are in
+  `pcapread`: the default-order arm in `ord_of`, the length guards in
+  `magic_order_in` and `custom_head`, the "nothing there" arms of the
+  interface and snapshot lookups, and the five arms of
+  `ng_packet_head_done`, `ng_body_done`, `classic_record_done`,
+  `ng_prefix_done` and `complete_unit` that a step already knowing its
+  own kind cannot reach.  The eleventh is `order_of_magic`'s length
+  guard in `pcapngblock`.
+- The entries under 0.0.1's `### Known` still stand: no dependencies
+  (and the `E2015` reason ipaddr-nv could not be one), no device claim,
+  and the Decryption Secrets and Systemd Journal Export blocks decoded
+  only as `PcapSkipped`.
+
 ## 0.0.1 — 2026-09-17
 
 **The interface, published before anyone implements it.** Every public

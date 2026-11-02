@@ -1,7 +1,6 @@
 // tests/pcapwrite_tests.nv — the writer: the length a caller cannot
 // state wrongly, and the trailing length copy nothing may leave out.
 //
-// They COMPILE today and they FAIL at run with `not implemented`.
 // The sizes are the specifications' own: 24 octets of classic file
 // header, 16 of classic record header, 12 of pcapng block framing.
 

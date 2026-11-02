@@ -1,8 +1,6 @@
 // pcaplink.nv — what the captured octets of a packet are, before
 // anything looks at them.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE LINK TYPE IS THE ONLY THING THAT SAYS WHAT A PACKET IS
 //
 // A capture file holds octets and a number.  The number is the link
@@ -84,7 +82,14 @@ pub enum PcapLinkType
 //     println(pcaplink.link_name(pcaplink.link_type(9)))     // LINKTYPE_9
 // ```
 pub fn link_type(code: Int) -> PcapLinkType
-    todo("pcapfile-nv.pcaplink.link_type")
+    match code
+        0   => PcapLinkNull
+        1   => PcapLinkEthernet
+        101 => PcapLinkRaw
+        105 => PcapLinkIeee80211
+        113 => PcapLinkLinuxSll
+        276 => PcapLinkLinuxSll2
+        _   => PcapLinkOther(code)
 
 // The LINKTYPE number a link type is written as.
 //
@@ -100,7 +105,14 @@ pub fn link_type(code: Int) -> PcapLinkType
 //     println("${pcaplink.link_code(PcapLinkOther(147))}")
 // ```
 pub fn link_code(l: PcapLinkType) -> Int
-    todo("pcapfile-nv.pcaplink.link_code")
+    match l
+        PcapLinkNull        => 0
+        PcapLinkEthernet    => 1
+        PcapLinkIeee80211   => 105
+        PcapLinkRaw         => 101
+        PcapLinkLinuxSll    => 113
+        PcapLinkLinuxSll2   => 276
+        PcapLinkOther(code) => code
 
 // The registry's name for a link type: `"LINKTYPE_ETHERNET"`,
 // `"LINKTYPE_LINUX_SLL"`, and so on.
@@ -117,7 +129,14 @@ pub fn link_code(l: PcapLinkType) -> Int
 //     println(pcaplink.link_name(PcapLinkOther(276)))   // LINKTYPE_276
 // ```
 pub fn link_name(l: PcapLinkType) -> Str
-    todo("pcapfile-nv.pcaplink.link_name")
+    match l
+        PcapLinkNull        => "LINKTYPE_NULL"
+        PcapLinkEthernet    => "LINKTYPE_ETHERNET"
+        PcapLinkIeee80211   => "LINKTYPE_IEEE802_11"
+        PcapLinkRaw         => "LINKTYPE_RAW"
+        PcapLinkLinuxSll    => "LINKTYPE_LINUX_SLL"
+        PcapLinkLinuxSll2   => "LINKTYPE_LINUX_SLL2"
+        PcapLinkOther(code) => "LINKTYPE_${code}"
 
 // Whether this package names the link type, rather than carrying its
 // number.
@@ -135,7 +154,9 @@ pub fn link_name(l: PcapLinkType) -> Str
 //     println("${pcaplink.is_named(PcapLinkOther(147))}")  // false
 // ```
 pub fn is_named(l: PcapLinkType) -> Bool
-    todo("pcapfile-nv.pcaplink.is_named")
+    match l
+        PcapLinkOther(_) => false
+        _                => true
 
 // How many octets of link-layer header come before the network-layer
 // header, when that is a fixed number.
@@ -163,7 +184,13 @@ pub fn is_named(l: PcapLinkType) -> Bool
 //         None    => println("read the header to find out")
 // ```
 pub fn fixed_header_length(l: PcapLinkType) -> ?Int
-    todo("pcapfile-nv.pcaplink.fixed_header_length")
+    match l
+        PcapLinkNull      => Some(4)
+        PcapLinkEthernet  => Some(14)
+        PcapLinkRaw       => Some(0)
+        PcapLinkLinuxSll  => Some(16)
+        PcapLinkLinuxSll2 => Some(20)
+        _                 => None
 
 // Whether the link-layer header carries a multi-octet field in the
 // FILE's byte order rather than in network order.
@@ -187,4 +214,6 @@ pub fn fixed_header_length(l: PcapLinkType) -> ?Int
 //     println("${pcaplink.family_is_in_file_order(PcapLinkEthernet)}") // false
 // ```
 pub fn family_is_in_file_order(l: PcapLinkType) -> Bool
-    todo("pcapfile-nv.pcaplink.family_is_in_file_order")
+    match l
+        PcapLinkNull => true
+        _            => false

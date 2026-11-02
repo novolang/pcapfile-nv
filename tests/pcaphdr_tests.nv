@@ -1,7 +1,6 @@
 // tests/pcaphdr_tests.nv — the four magic numbers, the classic file
 // header, and the packet both formats drain into.
 //
-// They COMPILE today and they FAIL at run with `not implemented`.
 // The vectors are the four magic numbers of libpcap's `savefile.c`
 // and the 24-octet header libpcap's `pcap_file_header` writes.
 
