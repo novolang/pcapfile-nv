@@ -153,6 +153,12 @@ markers.
   and the Decryption Secrets and Systemd Journal Export blocks decoded
   only as `PcapSkipped`.
 
+This release requires novo 0.23.0 or later.
+
+## 0.0.2 — 2026-10-25
+
+A file that names a sibling module's type, function or constant now has the `use` line for that module (E2033, E2003).  No signature and no behaviour changed.
+
 ## 0.0.1 — 2026-09-17
 
 **The interface, published before anyone implements it.** Every public
