@@ -1,6 +1,6 @@
 [package]
 name        = "pcapfile-nv"
-version     = "0.1.0"
+version     = "0.1.1"
 description = "Packet capture files, read and written without a file system: classic pcap and pcapng through one feed-and-drain reader that hands back the captured octets as a span into the caller's own chunk, with the byte order taken from the magic, the link type named, the timestamp resolution exact, and a builder that turns a header and packets back into bytes."
 license     = "Apache-2.0"
 
@@ -29,7 +29,7 @@ category    = "networking"
 tags        = ["pcap", "pcapng", "capture", "libpcap", "linktype", "tcpdump", "wireshark", "sans-io", "state-machine", "networking"]
 repository  = "https://github.com/novolang/pcapfile-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.23.0"
+novo        = ">= 0.26.3"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.

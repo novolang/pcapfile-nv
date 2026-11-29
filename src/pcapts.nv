@@ -100,43 +100,28 @@ pub struct PcapUnixTime
 
 // ── The arithmetic the conversions share ────────────────────────────
 
-// Ten to the `e`, by repeated multiplication.  `e` is never negative
-// here; `pow10(0)` is 1.
-fn pow10(e: Int) -> Int
-    var v = 1
-    for i in 0..e
-        v = v * 10
-    v
-
-// Two to the `e`.
-fn pow2(e: Int) -> Int
-    var v = 1
-    for i in 0..e
-        v = v * 2
-    v
-
 // The whole seconds `t` is at, at the resolution `r`.
 //
-// Not `ticks / ticks_per_second`, because `pow2(63)` is the one
+// Not `ticks / ticks_per_second`, because `int.pow(2, 63)` is the one
 // exponent a signed `Int` cannot hold and the shift answers it.
 fn whole_seconds(t: PcapTimestamp, r: PcapResolution) -> Int
     match r
-        PcapDecimalResolution(e) => t.count / pow10(e)
+        PcapDecimalResolution(e) => t.count / int.pow(10, e)
         PcapBinaryResolution(e)  =>
             if e >= 63
                 t.count >> 63
             else
-                t.count / pow2(e)
+                t.count / int.pow(2, e)
 
 // The ticks inside that second.
 fn inside_second(t: PcapTimestamp, r: PcapResolution) -> Int
     match r
-        PcapDecimalResolution(e) => t.count - t.count / pow10(e) * pow10(e)
+        PcapDecimalResolution(e) => t.count - t.count / int.pow(10, e) * int.pow(10, e)
         PcapBinaryResolution(e)  =>
             if e >= 63
                 t.count
             else
-                t.count - t.count / pow2(e) * pow2(e)
+                t.count - t.count / int.pow(2, e) * int.pow(2, e)
 
 // The nanoseconds inside a second that `rem` ticks are.
 //
@@ -149,14 +134,14 @@ fn nanos_of_ticks(rem: Int, r: PcapResolution) -> Int
     match r
         PcapDecimalResolution(e) =>
             if e <= 9
-                rem * pow10(9 - e)
+                rem * int.pow(10, 9 - e)
             else
-                rem / pow10(e - 9)
+                rem / int.pow(10, e - 9)
         PcapBinaryResolution(e)  =>
             if e <= 30
-                rem * 1000000000 / pow2(e)
+                rem * 1000000000 / int.pow(2, e)
             else
-                let q = rem / pow2(e - 30)
+                let q = rem / int.pow(2, e - 30)
                 q * 1000000000 / 1073741824
 
 // The ticks a count of nanoseconds is at the resolution `r`,
@@ -165,17 +150,17 @@ fn ticks_of_nanos(nanos: Int, r: PcapResolution) -> Int
     match r
         PcapDecimalResolution(e) =>
             if e <= 9
-                nanos / pow10(9 - e)
+                nanos / int.pow(10, 9 - e)
             else
-                nanos * pow10(e - 9)
+                nanos * int.pow(10, e - 9)
         PcapBinaryResolution(e)  =>
             if e <= 30
-                nanos * pow2(e) / 1000000000
+                nanos * int.pow(2, e) / 1000000000
             else
                 // 2^e / 10^9 is written as 2^(e-9) / 1953125 so that
-                // the exponent 63, which `pow2` cannot reach, does
-                // not have to be.
-                let q = pow2(e - 9)
+                // the exponent 63, which `int.pow(2, e)` cannot
+                // reach, does not have to be.
+                let q = int.pow(2, e - 9)
                 let k = q / 1953125
                 let rest = q % 1953125 * 512
                 nanos * k + nanos * rest / 1000000000
@@ -281,8 +266,8 @@ pub fn tsresol_octet(r: PcapResolution) -> Result<Int, PcapError>
 // ```
 pub fn ticks_per_second(r: PcapResolution) -> Int
     match r
-        PcapDecimalResolution(e) => pow10(e)
-        PcapBinaryResolution(e)  => pow2(e)
+        PcapDecimalResolution(e) => int.pow(10, e)
+        PcapBinaryResolution(e)  => int.pow(2, e)
 
 // Whether this resolution is finer than one nanosecond.
 //
@@ -458,12 +443,12 @@ pub fn is_exact(u: PcapUnixTime, r: PcapResolution) -> Bool
             if e > 9
                 true
             else
-                u.nanoseconds - u.nanoseconds / pow10(9 - e) * pow10(9 - e) == 0
+                u.nanoseconds - u.nanoseconds / int.pow(10, 9 - e) * int.pow(10, 9 - e) == 0
         PcapBinaryResolution(e)  =>
             if e >= 9
                 1953125 * (u.nanoseconds / 1953125) == u.nanoseconds
             else
-                let span = pow2(9 - e) * 1953125
+                let span = int.pow(2, 9 - e) * 1953125
                 u.nanoseconds - u.nanoseconds / span * span == 0
 
 // A classic pcap record's two fields as a tick count.

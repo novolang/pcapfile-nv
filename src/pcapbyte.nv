@@ -75,39 +75,27 @@ pub fn opposite(o: PcapByteOrder) -> PcapByteOrder
         PcapBigEndian    => PcapLittleEndian
         PcapLittleEndian => PcapBigEndian
 
-// ── The arithmetic the reads and the writes share ───────────────────
+// ── The readers the public reads share ──────────────────────────────
 
-// Two's complement: an unsigned value at or above the halfway point of
-// its width is the negative number `v - span`.
-fn signed(v: Int, span: Int) -> Int
-    if v >= span / 2
-        return v - span
-    v
+// The readers of the standard library, picked by byte order.  The
+// parameter is `b` here because a parameter named `bytes` hides the
+// module of that name.
 
-// The `n` low octets of `v`, least significant first.
-//
-// `v` may be negative, and the division is floored rather than
-// truncated so that the borrow carries: -257 is FE FF, not FF FF.
-fn low_octets(v: Int, n: Int) -> [u8]
-    var out: [u8] = list.with_capacity(n)
-    var rest = v
-    for i in 0..n
-        var octet = rest % 256
-        if octet < 0
-            octet = octet + 256
-        let _ = list.try_push(out, octet as u8)
-        rest = (rest - octet) / 256
-    out
+fn u16_at(b: [u8], at: Int, o: PcapByteOrder) -> ?Int
+    match o
+        PcapBigEndian    => bytes.try_read_u16_be(b, at)
+        PcapLittleEndian => bytes.try_read_u16_le(b, at)
 
-// `n` octets of `v`, laid down the way `o` writes them.
-fn octets_in(v: Int, n: Int, o: PcapByteOrder) -> [u8]
-    let low = low_octets(v, n)
-    if o == PcapLittleEndian
-        return low
-    var out: [u8] = list.with_capacity(n)
-    for i in 0..n
-        let _ = list.try_push(out, low[n - 1 - i])
-    out
+fn u32_at(b: [u8], at: Int, o: PcapByteOrder) -> ?Int
+    match o
+        PcapBigEndian    => bytes.try_read_u32_be(b, at)
+        PcapLittleEndian => bytes.try_read_u32_le(b, at)
+
+// All 64 bits as an `Int`, so the top bit set reads as a negative one.
+fn u64_at(b: [u8], at: Int, o: PcapByteOrder) -> ?Int
+    match o
+        PcapBigEndian    => bytes.try_read_u64_be(b, at)
+        PcapLittleEndian => bytes.try_read_u64_le(b, at)
 
 // Two octets of `bytes` at `at`, as an unsigned value from 0 to 65535.
 //
@@ -125,13 +113,7 @@ fn octets_in(v: Int, n: Int, o: PcapByteOrder) -> [u8]
 //         None    => println("not two octets")
 // ```
 pub fn read_u16(bytes: [u8], at: Int, o: PcapByteOrder) -> ?Int
-    if at < 0 or at + 2 > list.len(bytes)
-        return None
-    let a = bytes[at] as Int
-    let b = bytes[at + 1] as Int
-    match o
-        PcapBigEndian    => Some(a * 256 + b)
-        PcapLittleEndian => Some(b * 256 + a)
+    u16_at(bytes, at, o)
 
 // Four octets of `bytes` at `at`, as an unsigned value from 0 to
 // 4294967295.
@@ -151,15 +133,7 @@ pub fn read_u16(bytes: [u8], at: Int, o: PcapByteOrder) -> ?Int
 //         None    => println("not four octets")
 // ```
 pub fn read_u32(bytes: [u8], at: Int, o: PcapByteOrder) -> ?Int
-    if at < 0 or at + 4 > list.len(bytes)
-        return None
-    let a = bytes[at] as Int
-    let b = bytes[at + 1] as Int
-    let c = bytes[at + 2] as Int
-    let d = bytes[at + 3] as Int
-    match o
-        PcapBigEndian    => Some(a * 16777216 + b * 65536 + c * 256 + d)
-        PcapLittleEndian => Some(d * 16777216 + c * 65536 + b * 256 + a)
+    u32_at(bytes, at, o)
 
 // Four octets of `bytes` at `at`, as a SIGNED value from -2147483648
 // to 2147483647.
@@ -181,7 +155,7 @@ pub fn read_u32(bytes: [u8], at: Int, o: PcapByteOrder) -> ?Int
 // ```
 pub fn read_i32(bytes: [u8], at: Int, o: PcapByteOrder) -> ?Int
     match read_u32(bytes, at, o)
-        Some(v) => Some(signed(v, 4294967296))
+        Some(v) => Some(bits.sign_extend(v, 32))
         None    => None
 
 // Eight octets of `bytes` at `at`, as an unsigned value.
@@ -204,23 +178,17 @@ pub fn read_i32(bytes: [u8], at: Int, o: PcapByteOrder) -> ?Int
 //         None    => println("not eight octets, or too large for an Int")
 // ```
 pub fn read_u64(bytes: [u8], at: Int, o: PcapByteOrder) -> ?Int
-    if at < 0 or at + 8 > list.len(bytes)
-        return None
-    // The two halves in the order they lie, so that the high one is
-    // whichever the file put first.
-    let first = read_u32(bytes, at, o) ?? 0
-    let second = read_u32(bytes, at + 4, o) ?? 0
-    var hi = second
-    var lo = first
-    if o == PcapBigEndian
-        hi = first
-        lo = second
-    // 0xFFFFFFFFFFFFFFFF, the unknown section length, lands here: no
-    // signed `Int` holds it and `pcapngblock.section_length` is what
-    // turns it back into "the writer did not know".
-    if hi > 2147483647
-        return None
-    Some(hi * 4294967296 + lo)
+    match u64_at(bytes, at, o)
+        Some(v) =>
+            // 0xFFFFFFFFFFFFFFFF, the unknown section length, lands
+            // here: no signed `Int` holds it and
+            // `pcapngblock.section_length` is what turns it back into
+            // "the writer did not know".
+            if v < 0
+                None
+            else
+                Some(v)
+        None    => None
 
 // Eight octets of `bytes` at `at`, as a signed value.
 //
@@ -241,18 +209,7 @@ pub fn read_u64(bytes: [u8], at: Int, o: PcapByteOrder) -> ?Int
 //         None    => println("not eight octets")
 // ```
 pub fn read_i64(bytes: [u8], at: Int, o: PcapByteOrder) -> ?Int
-    if at < 0 or at + 8 > list.len(bytes)
-        return None
-    let first = read_u32(bytes, at, o) ?? 0
-    let second = read_u32(bytes, at + 4, o) ?? 0
-    var hi = second
-    var lo = first
-    if o == PcapBigEndian
-        hi = first
-        lo = second
-    if hi > 2147483647
-        hi = signed(hi, 4294967296)
-    Some(hi * 4294967296 + lo)
+    u64_at(bytes, at, o)
 
 // `v` as two octets in `o`.
 //
@@ -272,7 +229,9 @@ pub fn read_i64(bytes: [u8], at: Int, o: PcapByteOrder) -> ?Int
 pub fn write_u16(v: Int, o: PcapByteOrder) -> Result<[u8], PcapError>
     if v < 0 or v > 65535
         return Err(PcapUnwritable(0, "${v} in a 16-bit field"))
-    Ok(octets_in(v, 2, o))
+    if o == PcapLittleEndian
+        return Ok([...bytes.u16_le_list(v)])
+    Ok([...bytes.u16_be_list(v)])
 
 // `v` as four octets in `o`.
 //
@@ -289,7 +248,9 @@ pub fn write_u16(v: Int, o: PcapByteOrder) -> Result<[u8], PcapError>
 pub fn write_u32(v: Int, o: PcapByteOrder) -> Result<[u8], PcapError>
     if v < 0 or v > 4294967295
         return Err(PcapUnwritable(0, "${v} in a 32-bit field"))
-    Ok(octets_in(v, 4, o))
+    if o == PcapLittleEndian
+        return Ok([...bytes.u32_le_list(v)])
+    Ok([...bytes.u32_be_list(v)])
 
 // `v` as four octets in `o`, signed.
 //
@@ -308,7 +269,9 @@ pub fn write_u32(v: Int, o: PcapByteOrder) -> Result<[u8], PcapError>
 pub fn write_i32(v: Int, o: PcapByteOrder) -> Result<[u8], PcapError>
     if v < 0 - 2147483648 or v > 2147483647
         return Err(PcapUnwritable(0, "${v} in a signed 32-bit field"))
-    Ok(octets_in(v + 4294967296, 4, o))
+    if o == PcapLittleEndian
+        return Ok([...bytes.i32_le_list(v)])
+    Ok([...bytes.i32_be_list(v)])
 
 // `v` as eight octets in `o`, signed.
 //
@@ -324,4 +287,6 @@ pub fn write_i32(v: Int, o: PcapByteOrder) -> Result<[u8], PcapError>
 //         Err(e) => println(e.message())
 // ```
 pub fn write_i64(v: Int, o: PcapByteOrder) -> Result<[u8], PcapError>
-    Ok(octets_in(v, 8, o))
+    if o == PcapLittleEndian
+        return Ok([...bytes.i64_le_list(v)])
+    Ok([...bytes.i64_be_list(v)])

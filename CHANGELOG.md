@@ -5,6 +5,20 @@ All notable changes to pcapfile-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.1 — 2026-11-29
+
+### Changed
+
+- `pcapbyte` reads through `bytes.try_read_u16_*`, `try_read_u32_*` and
+  `try_read_u64_*`, writes through `bytes.u16_*_list`, `u32_*_list`,
+  `i32_*_list` and `i64_*_list`, and extends the sign of a 32-bit
+  field with `bits.sign_extend`.  The private helpers `signed`,
+  `low_octets` and `octets_in` are removed.
+- `pcapts` takes its powers of ten and of two from `int.pow`; the
+  private `pow10` and `pow2` are removed.
+- No signature and no answer of any function changes.
+- The package declares `novo = ">= 0.26.3"`.
+
 ## 0.1.0 — 2026-10-11
 
 **The bodies.**  The interface published as 0.0.1 is implemented, and
